@@ -12,9 +12,28 @@ from flask import Flask, request, jsonify
 import geocode, commercial, decline_grade, decline_idx, vacancy, building, config, kosis
 
 app = Flask(__name__)
-_GRADE_CACHE = {}   # 시군구+연도 쇠퇴등급 캐시(정적)
-_IDX_CACHE = {}     # 시군구+연도 쇠퇴지표(실측값) 캐시(정적)
+_GRADE_CACHE = {}       # 시군구+연도 쇠퇴등급 캐시 — 첫 화면용 축소분
+_GRADE_FULL_CACHE = {}  # 시군구+연도 쇠퇴등급 캐시 — 상세 카드용 전체 40개(/api/grades가 채움)
+_IDX_CACHE = {}         # 시군구+연도 쇠퇴지표(실측값) 캐시(정적)
 DC = config.DECLINE_CRITERIA  # 법정 기준(인구20%/사업체5%/노후50%, 2개 충족)
+
+# 첫 화면(종합판정·자동태그·공가율)이 실제로 쓰는 지표만 추린 목록.
+# 이걸 넘기면 진단 1회당 정부 API 호출이 80회 → 9회로 줄어든다. 나머지 상세 40개 등급은
+# /api/grades가 화면을 그린 뒤 따로 가져온다. data.go.kr 일 10,000회 한도를 지키기 위한 조치.
+GRADE_WANTED = [
+    ("인구변화율(주민등록", "인구순이동률", "인구변화율"),
+    ("총사업체수증감률", "총종사자수증감률"),
+    ("노후건축물비율", "노후주택비율"),
+    ("신규주택비율",),   # 아래 3개는 자동태그·공가율 배지용 — 없는 시군구가 있어 필수로 걸지 않는다
+    ("노령화지수",),
+    ("공가율",),
+]
+GRADE_REQUIRED = GRADE_WANTED[:3]   # 종합판정에 쓰는 3대 지표만 필수
+IDX_WANTED = [
+    ("인구변화율(주민등록", "인구순이동률", "인구변화율"),
+    ("총사업체수증감", "총종사자수증감"),
+    ("노후건축물비율", "노후주택비율"),
+]
 
 GRADE_LABEL = {"A":"양호","B":"주의","C":"경계","D":"쇠퇴 진행","E":"쇠퇴 심각","–":"미상"}
 
@@ -164,7 +183,45 @@ def compute_tags(comm, grades, verdict):
         tags.append(["쇠퇴 우려 지역", "warn"] if verdict["is_declining"] else ["정량 안정권", "good"])
     return tags
 
-def diagnose(address=None, radius=500, year="2023", latlon=None):
+def _fetch_year(signgu, year):
+    """해당 시군구·연도의 (등급 축소분, 실측 지표). 캐시 적중 시 정부 API 호출 0회."""
+    ck = f"{signgu}_{year}"; ick = f"idx_{signgu}_{year}"
+    # 상세(전체 40개)를 이미 받아둔 시군구면 그걸 그대로 쓴다 → 추가 호출 0회
+    if ck not in _GRADE_CACHE and ck in _GRADE_FULL_CACHE:
+        _GRADE_CACHE[ck] = _GRADE_FULL_CACHE[ck]
+    need_g = ck not in _GRADE_CACHE; need_i = ick not in _IDX_CACHE
+    if need_g or need_i:
+        # 등급·실측 두 조회를 동시 실행(신규 시군구 첫 조회 지연 절반으로)
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=2) as _ex:
+            _fg = _ex.submit(decline_grade.sigungu_indicators, signgu, year, 40, GRADE_WANTED, GRADE_REQUIRED) if need_g else None
+            _fi = _ex.submit(decline_idx.sigungu_values, signgu, year, 40, IDX_WANTED) if need_i else None
+            if _fg is not None:
+                try: _GRADE_CACHE[ck] = _fg.result()
+                except Exception: _GRADE_CACHE[ck] = []
+            if _fi is not None:
+                try: _IDX_CACHE[ick] = _fi.result()
+                except Exception: _IDX_CACHE[ick] = []
+    return _GRADE_CACHE.get(ck, []), _IDX_CACHE.get(ick, [])
+
+def _parse_poly(s):
+    """'lat,lon;lat,lon;...' → [[lat, lon], ...]. 꼭짓점 3개 미만이면 None."""
+    pts = []
+    for part in (s or "").split(";"):
+        if not part.strip():
+            continue
+        try:
+            a, b = part.split(",")
+            pts.append([float(a), float(b)])
+        except ValueError:
+            return None
+    return pts if len(pts) >= 3 else None
+
+def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
+    if poly:  # 구역계(폴리곤) 진단 — 중심점은 역지오코딩, 상권은 폴리곤 내부만 집계
+        c, r = commercial.polygon_centroid_radius(poly)
+        latlon = latlon or c
+        radius = max(radius or 0, r or 0)   # 폴리곤을 감싸는 원으로 넉넉히 받아온 뒤 걸러낸다
     if latlon:  # 지도 클릭 지점 진단(역지오코딩)
         geo = geocode.reverse_geocode(latlon[0], latlon[1])
         if not geo:
@@ -173,9 +230,32 @@ def diagnose(address=None, radius=500, year="2023", latlon=None):
     else:
         geo = geocode.geocode(address)
         if not geo:
-            dbg = getattr(geocode, "_LAST_GEO_DEBUG", None)
-            return {"error": f"주소를 좌표로 변환하지 못했습니다. ({dbg})"}
+            # geocode.py가 실제로 채우는 변수명은 _LAST_VWORLD_DEBUG다.
+            # 예전엔 _LAST_GEO_DEBUG를 읽어서 실패 원인이 항상 (None)으로만 찍혔다.
+            dbg = getattr(geocode, "_LAST_VWORLD_DEBUG", None)
+            hint = ""
+            if isinstance(dbg, dict):
+                hint = f" (VWorld {dbg.get('status') or dbg.get('http')}: {dbg.get('error') or dbg.get('raw') or ''})"
+            return {"error": f"주소를 좌표로 변환하지 못했습니다. 지번·도로명 표기를 바꿔 다시 시도해 주세요.{hint}"}
     rows = commercial.stores_in_radius(geo["lon"], geo["lat"], radius) or []
+    zone = None
+    if poly:
+        radius_rows = len(rows)
+        inside, unknown = commercial.filter_in_polygon(rows, poly)
+        zone = {"vertex_count": len(poly),
+                "area_m2": round(commercial.polygon_area_m2(poly)),
+                "search_radius": radius,
+                "stores_in_radius": radius_rows,
+                "stores_in_zone": len(inside),
+                "no_coord": unknown,
+                "fallback": False}
+        if radius_rows and unknown == radius_rows:
+            # 점포 좌표를 한 건도 못 읽음(응답 필드명 변경 등) → 0개로 보여주지 말고
+            # 반경 집계로 되돌리고 화면에 사유를 밝힌다. 조용히 틀리는 것보다 낫다.
+            zone["fallback"] = True
+            zone["stores_in_zone"] = radius_rows
+        else:
+            rows = inside
     comm = commercial.summarize(rows) if rows else {"total_stores":0,"by_major_category":{},"note":""}
     key = f"{round(geo['lat'],4)}_{round(geo['lon'],4)}_{radius}"
     snap_path = f"snapshots/{key}.json"
@@ -189,29 +269,28 @@ def diagnose(address=None, radius=500, year="2023", latlon=None):
         vacancy.save(cur, snap_path)
         vac = {"has_prev":False, "base_date":cur["date"], "base_count":cur["count"]}
     signgu = _signgu_from_geo(geo)
-    grades = []; idx_vals = []
+    grades = []; idx_vals = []; year_used = year; year_note = None
     if signgu:
-        ck = f"{signgu}_{year}"; ick = f"idx_{signgu}_{year}"
-        need_g = ck not in _GRADE_CACHE; need_i = ick not in _IDX_CACHE
-        if need_g or need_i:
-            # 등급·실측 두 조회를 동시 실행(신규 시군구 첫 조회 지연 절반으로)
-            from concurrent.futures import ThreadPoolExecutor as _TPE
-            with _TPE(max_workers=2) as _ex:
-                _fg = _ex.submit(decline_grade.sigungu_indicators, signgu, year) if need_g else None
-                _fi = _ex.submit(decline_idx.sigungu_values, signgu, year) if need_i else None
-                if _fg is not None:
-                    try: _GRADE_CACHE[ck] = _fg.result()
-                    except Exception: _GRADE_CACHE[ck] = []
-                if _fi is not None:
-                    try: _IDX_CACHE[ick] = _fi.result()
-                    except Exception: _IDX_CACHE[ick] = []
-        grades = _GRADE_CACHE.get(ck, []); idx_vals = _IDX_CACHE.get(ick, [])
+        grades, idx_vals = _fetch_year(signgu, year)
+        # 시군구별로 최신 연도 커버리지가 다르다. 산청(48860) 2023은 노후건축물비율 실측이
+        # 없어 등급 폴백으로 떨어지는데, 노후건축물은 이 앱에서 유일하게 법정 직접판정이
+        # 가능한 지표다. 그게 빠지면 "법정 충족" 판정 자체를 못 하고 종합등급도 과대해진다
+        # (산청 2023=E / 2022=D). 실측이 없으면 직전 연도로 후퇴하되, 반드시 화면에 밝힌다.
+        for back in (1, 2):
+            if decline_idx.find_value(idx_vals, "노후건축물비율", "노후주택비율")[0] is not None:
+                break
+            try:
+                alt = str(int(year) - back)
+            except ValueError:
+                break
+            g2, i2 = _fetch_year(signgu, alt)
+            if decline_idx.find_value(i2, "노후건축물비율", "노후주택비율")[0] is not None:
+                grades, idx_vals, year_used = g2, i2, alt
+                year_note = (f"{year}년은 이 시군구의 노후건축물비율 실측이 제공되지 않아 "
+                             f"{alt}년 기준으로 진단했습니다. (법정 직접판정이 가능한 유일한 지표입니다)")
+                break
     gonga = next((int(g["value"]) for g in grades if "공가율" in (g["mean"] or "")), None)
     vac["gonga"] = gonga
-    by_sector = {}
-    for g in grades:
-        by_sector.setdefault(g["sector"], []).append(
-            {"name": (g["mean"] or "").replace(" 등급",""), "value": int(g["value"]) if g["value"] else None})
     verdict = compute_verdict(grades, idx_vals) if (grades or idx_vals) else None
     tags = compute_tags(comm, grades, verdict)
     no_grade = (bool(signgu) and not grades)  # 시군구는 잡혔으나 등급 데이터 미제공(예: 울산 일부)
@@ -221,10 +300,12 @@ def diagnose(address=None, radius=500, year="2023", latlon=None):
         bld = None
     return {"address":address, "lat":geo["lat"], "lon":geo["lon"],
             "sigungu":geo.get("sigungu"), "emd":geo.get("emd"), "radius":radius,
-            "commercial":comm, "vacancy":vac, "grades_by_sector":by_sector,
+            "commercial":comm, "vacancy":vac, "zone":zone,
             "diagnosis":verdict, "tags":tags, "no_grade":no_grade, "building":bld,
-            "grade_area":geo.get("sigungu"), "grade_year":year,
-            "grade_count": len(grades), "sigungu_code": signgu}
+            "grade_area":geo.get("sigungu"),
+            "grade_year":year_used, "year_requested":year, "year_note":year_note,
+            "sigungu_code": signgu}
+            # grades_by_sector(상세 40개)는 응답에 싣지 않는다 → 화면을 먼저 그리고 /api/grades가 채운다
 
 @app.route("/health")
 def health():
@@ -257,7 +338,11 @@ def api_diagnose():
     radius = int(request.args.get("radius", 500))
     year = request.args.get("year", "2023")
     lat = request.args.get("lat"); lon = request.args.get("lon")
+    poly = _parse_poly(request.args.get("poly"))
     try:
+        if poly:         # 구역계(폴리곤) — 그 구역 내부만 집계
+            ll = (float(lat), float(lon)) if lat and lon else None
+            return jsonify(diagnose(radius=radius, latlon=ll, year=year, poly=poly))
         if lat and lon:  # 지도 클릭 지점
             return jsonify(diagnose(radius=radius, latlon=(float(lat), float(lon)), year=year))
         if not addr:
@@ -265,6 +350,27 @@ def api_diagnose():
         return jsonify(diagnose(addr, radius, year))
     except Exception as e:
         return jsonify({"error": f"오류: {e}"})
+
+@app.route("/api/grades")
+def api_grades():
+    """상세 등급 40개(부문별). 첫 화면을 그린 뒤 따로 호출된다 — 진단 응답을 붙잡아두지 않기 위함."""
+    signgu = request.args.get("code", "").strip()
+    year = request.args.get("year", "2023")
+    if not signgu:
+        return jsonify({"error": "시군구 코드가 없습니다."})
+    try:
+        ck = f"{signgu}_{year}"
+        if ck not in _GRADE_FULL_CACHE:
+            _GRADE_FULL_CACHE[ck] = decline_grade.sigungu_indicators(signgu, year)
+        rows = _GRADE_FULL_CACHE[ck]
+        by_sector = {}
+        for g in rows:
+            by_sector.setdefault(g["sector"], []).append(
+                {"name": (g["mean"] or "").replace(" 등급",""),
+                 "value": int(g["value"]) if g["value"] else None})
+        return jsonify({"grades_by_sector": by_sector, "grade_count": len(rows)})
+    except Exception as e:
+        return jsonify({"error": f"등급 조회 오류: {e}"})
 
 @app.route("/api/trend")
 def api_trend():
@@ -459,6 +565,9 @@ input#addr::placeholder{color:var(--n400)}
 .zsel{border:1px solid var(--n200);background:var(--card);color:var(--n700);font-family:inherit;font-size:13px;border-radius:9px;padding:8px 10px}
 .drawstat{font-size:12px;color:var(--red700);margin:0 0 8px}
 .drawinfo{font-size:12px;color:var(--n600);margin:0 0 10px}
+.zonesum{background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;padding:12px 14px;margin:0 0 16px;font-size:12.5px;line-height:1.7;color:#7c2d12}
+.zonesum b{font-weight:700}
+.zonesum.warnfb{background:var(--red50);border-color:var(--red200);color:var(--red700)}
 .drawinfo b{color:var(--fg);font-weight:700}
 .mapcard.drawing #map{cursor:crosshair}
 .anatabs{display:flex;flex-wrap:wrap;gap:6px;background:var(--n100);border:1px solid var(--n200);border-radius:12px;padding:4px;margin:0 0 20px}
@@ -571,6 +680,11 @@ input#addr::placeholder{color:var(--n400)}
   .feats{grid-template-columns:1fr}
   .indgrid{grid-template-columns:1fr}
   .row{grid-template-columns:108px 1fr 46px}
+  .sigstrip{flex-direction:column;gap:8px}   /* 3열이 찌그러져 값이 잘리던 문제 */
+  #map{height:340px}
+  .searchbar{flex-wrap:wrap;gap:10px}
+  input#addr{flex:1 0 100%;font-size:16px}   /* iOS 자동 확대(16px 미만) 방지 */
+  .gobtn{width:100%}
 }
 </style></head><body><div class=wrap>
 
@@ -586,7 +700,7 @@ input#addr::placeholder{color:var(--n400)}
   </div>
   <div class=searchmeta>
     <div class=radiobar id=radio></div>
-    <span class=hint>처음 조회 시 10~20초 소요</span>
+    <span class=hint>새 시·군·구 첫 조회는 수 초 걸립니다 (같은 지역 재조회는 즉시)</span>
   </div>
 </div>
 
@@ -608,6 +722,10 @@ input#addr::placeholder{color:var(--n400)}
 const out=document.getElementById('out');
 let RADIUS=500, _map=null;
 let _drawMode=false, _polyPts=[], _polyLayer=null, _polyLine=null, _vtxLayer=null, _zoneCentroid=null, _zoneRadius=null;
+// 진단 요청 일련번호. 조회가 수십 초 걸리는 API라, 먼저 보낸 요청의 응답이 늦게 도착해
+// 나중에 조회한 지역의 화면을 덮어쓰는 사고가 실제로 난다(다른 지역 수치를 보게 됨).
+// 항상 '가장 최근에 보낸 요청'의 응답만 렌더한다.
+let _reqSeq=0, _abort=null;
 function esc(s){return (s==null?'':(''+s)).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 
 // 등급 색
@@ -661,19 +779,33 @@ document.getElementById('feats').innerHTML=FEATS.map(f=>
   '<div class=feat><span class=fi>'+f.i+'</span><h3>'+f.t+'</h3><p>'+f.b+'</p></div>'
 ).join('');
 
-async function run(){
-  const a=document.getElementById('addr').value.trim(); if(!a)return;
-  _polyPts=[];
-  const btn=document.getElementById('go'); btn.disabled=true;
-  out.innerHTML='<div class="card"><div class=loading><div class=spin></div>정부 데이터를 불러오는 중…</div></div>';
+// 모든 진단 요청의 단일 창구. 새 요청이 들어오면 이전 요청은 중단하고, 늦게 도착한
+// 옛 응답은 버린다. 이 가드가 없으면 "합천을 조회했는데 산청 수치가 보이는" 사고가 난다.
+async function _diagnose(url, msg){
+  const my=++_reqSeq;
+  if(_abort){try{_abort.abort();}catch(e){}}
+  const ac=(window.AbortController? new AbortController():null); _abort=ac;
+  const btn=document.getElementById('go'); if(btn)btn.disabled=true;
+  out.innerHTML='<div class="card"><div class=loading><div class=spin></div>'+esc(msg)+'</div></div>';
   out.scrollIntoView({behavior:'smooth',block:'start'});
   try{
-    const r=await fetch('/api/diagnose?address='+encodeURIComponent(a)+'&radius='+RADIUS);
+    const r=await fetch(url, ac?{signal:ac.signal}:undefined);
     const d=await r.json();
-    if(d.error){out.innerHTML='<div class=err>'+esc(d.error)+'</div>';}
-    else render(d);
-  }catch(e){out.innerHTML='<div class=err>요청 실패: '+esc(e)+'</div>';}
-  btn.disabled=false;
+    if(my!==_reqSeq) return null;               // 더 최신 요청이 있다 → 이 응답은 폐기
+    if(d.error){out.innerHTML='<div class=err>'+esc(d.error)+'</div>'; return null;}
+    render(d); return d;
+  }catch(e){
+    if(my!==_reqSeq || (e&&e.name==='AbortError')) return null;
+    out.innerHTML='<div class=err>요청 실패: '+esc(e)+'</div>'; return null;
+  }finally{
+    if(my===_reqSeq && btn) btn.disabled=false;
+  }
+}
+
+async function run(){
+  const a=document.getElementById('addr').value.trim(); if(!a)return;
+  clearDraw(false);   // 주소를 새로 조회하면 구역계 상태를 완전히 비운다(중심점·반경 잔상 제거)
+  await _diagnose('/api/diagnose?address='+encodeURIComponent(a)+'&radius='+RADIUS,'정부 데이터를 불러오는 중…');
 }
 
 function reset(){out.innerHTML='';window.scrollTo({top:0,behavior:'smooth'});}
@@ -690,6 +822,10 @@ function printOne(el){
 
 function meanOf(arr){const vs=arr.map(g=>g.value).filter(v=>v!=null);
   if(!vs.length)return null;return Math.round(vs.reduce((a,c)=>a+c,0)/vs.length*10)/10;}
+
+// 집계 범위 표기 — 구역계로 분석했으면 반경이 아니라 '구역계 내부'가 기준이다
+function _radLabel(r){ r=r||500; return r>=1000?(r/1000)+'km':r+'m'; }
+function scopeLabel(d){ return (d&&d.zone&&!d.zone.fallback)? '구역계 내부' : ('반경 '+_radLabel(d&&d.radius)); }
 
 function gauge(g){ // 전국 상대등급 1~10 게이지
   let s='<div class=gauge><div class=gl2><span>전국 상대등급</span><span>1 ← → 10</span></div><div class=gtrack>';
@@ -763,6 +899,41 @@ function trendChart(series, opts){
     +'<div class=tcplot>'+svg+'</div></div>'
     +'<div class=tcxax><span>'+first.year+'</span><span>'+last.year+'</span></div>';
 }
+// 상세 등급(40개) 지연 로드 — 첫 화면 응답에서 분리해 정부 API 왕복을 화면 뒤로 넘긴다
+function gradeSections(secs){
+  const order=['인구사회','산업경제','물리환경'];
+  if(!secs||!Object.keys(secs).length) return '<div class=cnote>등급 데이터를 불러오지 못했습니다.</div>';
+  let s='';
+  for(const sec of order){
+    if(!secs[sec])continue;
+    const m=meanOf(secs[sec]);
+    s+='<div class=sector><div class=st>'+sec+'부문 <span class=c>'+secs[sec].length+'개 지표</span><span class=mean>평균 '+(m==null?'–':m)+'<span style="color:var(--n400);font-weight:400;font-size:11px"> /10</span></span></div><div class=rows>';
+    for(const g of secs[sec]){
+      const val=(g.value==null?0:g.value);
+      s+='<div class=row><div class=rn title="'+esc(g.name)+'">'+esc(g.name)+'</div><div class=bar><div class="barf soft" style="width:'+(val*10)+'%"></div></div><div class=rv>'+(g.value==null?'–':g.value)+'<span class=u>/10</span></div></div>';
+    }
+    s+='</div></div>';
+  }
+  return s||'<div class=cnote>등급 데이터를 불러오지 못했습니다.</div>';
+}
+async function loadGrades(d){
+  if(!d||!d.sigungu_code) return;
+  const my=_reqSeq;
+  try{
+    const r=await fetch('/api/grades?code='+encodeURIComponent(d.sigungu_code)+'&year='+encodeURIComponent(d.grade_year||''));
+    const t=await r.json();
+    if(my!==_reqSeq) return;                    // 그 사이 다른 지역을 조회했으면 버린다
+    const b=document.getElementById('gradedetail'); if(!b) return;
+    if(t.error){ b.innerHTML='<div class=cnote>'+esc(t.error)+'</div>'; return; }
+    b.innerHTML=gradeSections(t.grades_by_sector);
+    const meta=document.getElementById('gdmeta');
+    if(meta&&t.grade_count) meta.textContent=(d.grade_area||'')+' · '+(d.grade_year||'')+' · '+t.grade_count+'개';
+  }catch(e){
+    const b=document.getElementById('gradedetail');
+    if(b) b.innerHTML='<div class=cnote>상세 등급을 불러오지 못했습니다.</div>';
+  }
+}
+
 async function loadTrends(d){
   if(!d || !d.sigungu_code) return;
   try{
@@ -808,12 +979,19 @@ function coreSummary(d){
 }
 
 function render(d){
-  const dg=d.diagnosis, c=d.commercial, v=d.vacancy, secs=d.grades_by_sector||{};
+  const dg=d.diagnosis, c=d.commercial, v=d.vacancy;
   let h=''; window._lastD=d; h+=tabBar(0);
 
   // 툴바(뒤로 + 전체 PDF)
   h+='<div class="toolbar no-print"><div class=backrow onclick="reset()">'+IC.back+'다른 지역 진단</div>'
     +'<button class="pdfbtn solid" onclick="printAll()">'+IC.dl+' PDF 보고서 저장</button></div>';
+
+  // 기준연도 자동 후퇴 안내 — 조용히 연도를 바꾸면 안 되므로 반드시 화면에 밝힌다
+  if(d.year_note){
+    h+='<div class="card" style="border-color:var(--gC);background:#fffbeb"><div style="display:flex;gap:10px;align-items:flex-start">'
+      +'<span style="color:var(--gD)">'+IC.alert+'</span><div><div style="font-weight:700;font-size:15px">기준연도 '+esc(d.year_requested)+' → '+esc(d.grade_year)+' 자동 조정</div>'
+      +'<div class=cnote style="margin-top:4px">'+esc(d.year_note)+'</div></div></div></div>';
+  }
 
   // 등급 데이터 미제공 안내(예: 울산 일부)
   if(!dg && d.no_grade){
@@ -871,7 +1049,7 @@ function render(d){
     h+='<p style="margin-top:12px"><strong>① 인구 변화</strong> '+vtxt(mpop)+' — '+(mpop&&mpop.is_decline?'감소 방향으로 정주 인구 기반이 약화되고 있습니다.':'뚜렷한 감소는 확인되지 않았습니다.')+' <strong>② 사업체 변화</strong> '+vtxt(mbiz)+' — '+(mbiz&&mbiz.is_decline?'고용·상권 기반의 경제활동 축소 신호입니다.':'경제활동 기반은 유지 수준입니다.')+' <strong>③ 노후 건축물</strong> '+vtxt(mbld)+' — 법정 기준(준공 20년↑ 비율 50%↑) '+(mbld&&mbld.is_decline?'<span class=bad>충족</span>으로 물리적 노후가 심화되어 직접 판정이 가능합니다.':'미충족으로 물리환경 노후는 아직 임계 이하입니다.')+'</p>';
     const ts=(c&&c.total_stores)||0;
     const topcat=Object.entries((c&&c.by_major_category)||{}).sort(function(a,b){return b[1]-a[1];})[0];
-    h+='<p style="margin-top:12px"><strong>상권 현황</strong> — 반경 '+((d.radius||500)>=1000?((d.radius)/1000)+'km':(d.radius||500)+'m')+' 내 영업 점포 '+ts+'개'+(topcat?', 최다 업종 '+esc(topcat[0])+'('+topcat[1]+'개)':'')+'. '+(ts>=400?'상권이 밀집돼 유동·소비 기반이 상대적으로 두텁습니다.':(ts>=150?'상권 규모는 보통 수준입니다.':(ts>0?'상권이 희소해 자족 기능이 약합니다.':'반경 내 상권 데이터가 확인되지 않습니다.')))+'</p>';
+    h+='<p style="margin-top:12px"><strong>상권 현황</strong> — '+esc(scopeLabel(d))+' 영업 점포 '+ts+'개'+(topcat?', 최다 업종 '+esc(topcat[0])+'('+topcat[1]+'개)':'')+'. '+(ts>=400?'상권이 밀집돼 유동·소비 기반이 상대적으로 두텁습니다.':(ts>=150?'상권 규모는 보통 수준입니다.':(ts>0?'상권이 희소해 자족 기능이 약합니다.':'반경 내 상권 데이터가 확인되지 않습니다.')))+'</p>';
     if(v&&v.has_prev){ h+='<p style="margin-top:12px"><strong>빈 점포·폐업</strong> — '+esc(v.t0_date)+' → '+esc(v.t1_date)+' 사이 폐업 추정 '+v.closed+'개 · 신규 '+v.opened+'개 · 폐업률 '+v.closure_rate_pct+'%.'+(v.gonga!=null?' 주거 공가율(빈집) 등급 '+v.gonga+'/10.':'')+'</p>'; }
     else if(v){ h+='<p style="margin-top:12px"><strong>빈 점포·폐업</strong> — 기준 스냅샷 저장('+esc(v.base_date)+' · '+v.base_count+'개). 상가정보 분기 갱신 후 재실행 시 폐업·순증감이 자동 산출됩니다.'+(v.gonga!=null?' 주거 공가율(빈집) 등급 '+v.gonga+'/10.':'')+'</p>'; }
     if(d.building&&d.building.approved_year){ const age=new Date().getFullYear()-d.building.approved_year; h+='<p style="margin-top:12px"><strong>대상 건물(건축물대장)</strong> — 사용승인 '+d.building.approved_year+'년(노후 '+age+'년)'+(d.building.purpose?' · 주용도 '+esc(d.building.purpose):'')+(d.building.floors_up!=null?' · 지상 '+d.building.floors_up+'층':'')+'. '+(age>=30?'준공 30년 이상 노후건축물로 법정 노후 요건에 직접 해당합니다.':'')+'</p>'; }
@@ -892,7 +1070,19 @@ function render(d){
   h+=coreSummary(d);
 
   // 상권 현황
-  h+='<div class=card><div class=chead><div class=ct2><span class=ci2>'+IC.store+'</span>상권 현황</div><div style="display:flex;align-items:center;gap:8px"><span class=cn>반경 '+((d.radius||500)>=1000?((d.radius)/1000)+'km':(d.radius||500)+'m')+'</span><button class="pdfmini no-print" onclick="printOne(this.closest(\'.card\'))">'+IC.dl+' PDF</button></div></div>';
+  h+='<div class=card><div class=chead><div class=ct2><span class=ci2>'+IC.store+'</span>상권 현황</div><div style="display:flex;align-items:center;gap:8px"><span class=cn>'+esc(scopeLabel(d))+'</span><button class="pdfmini no-print" onclick="printOne(this.closest(\'.card\'))">'+IC.dl+' PDF</button></div></div>';
+  if(d.zone){
+    const z=d.zone, pyeong=Math.round(z.area_m2/3.3058).toLocaleString();
+    const head='꼭짓점 '+z.vertex_count+'개 · 면적 '+z.area_m2.toLocaleString()+' m²('+pyeong+'평)';
+    if(z.fallback){
+      h+='<div class="zonesum warnfb"><b>⚠ 구역계 내부 집계 실패 — 반경 집계로 대체</b><br>'+head
+        +' · 점포 좌표를 읽지 못해(상가 API 응답 필드 변경 가능) 조회반경 '+_radLabel(z.search_radius)+' 내 '+z.stores_in_radius+'개를 그대로 집계했습니다. 아래 수치는 구역 내부가 아니라 반경 기준입니다.</div>';
+    }else{
+      h+='<div class=zonesum><b>구역계 내부 집계</b> — '+head
+        +' · 조회반경 '+_radLabel(z.search_radius)+' 내 '+z.stores_in_radius+'개 중 <b>구역 내부 '+z.stores_in_zone+'개</b>만 집계'
+        +(z.no_coord?' · 좌표 없어 제외 '+z.no_coord+'개':'')+'</div>';
+    }
+  }
   const cats=Object.entries(c.by_major_category||{}).sort((a,b)=>b[1]-a[1]).slice(0,10);
   const cmax=cats.length?Math.max.apply(null,cats.map(x=>x[1])):1;
   if(cats.length){
@@ -921,21 +1111,10 @@ function render(d){
   if(v.gonga!=null)h+='<div style="margin-top:16px"><span class=badge>공가율(빈집) 등급 '+v.gonga+' / 10</span><div class=cnote>※ 주거 빈집 지표로, 상업 공실과는 구분됩니다.</div></div>';
   h+='</div>';
 
-  // 3부문 상세 등급
-  h+='<div class=card><div class=chead><div class=ct2><span class=ci2>'+IC.grid+'</span>쇠퇴진단 지표 상세</div><div style="display:flex;align-items:center;gap:8px"><span class=cn>'+esc(d.grade_area||'')+' · '+esc(d.grade_year)+' · '+(d.grade_count||0)+'개</span><button class="pdfmini no-print" onclick="printOne(this.closest(\'.card\'))">'+IC.dl+' PDF</button></div></div>';
-  const order=['인구사회','산업경제','물리환경'];
-  if(!secs||Object.keys(secs).length===0){h+='<div class=cnote>등급 데이터를 불러오지 못했습니다.</div>';}
-  for(const sec of order){
-    if(!secs[sec])continue;
-    const m=meanOf(secs[sec]);
-    h+='<div class=sector><div class=st>'+sec+'부문 <span class=c>'+secs[sec].length+'개 지표</span><span class=mean>평균 '+(m==null?'–':m)+'<span style="color:var(--n400);font-weight:400;font-size:11px"> /10</span></span></div><div class=rows>';
-    for(const g of secs[sec]){
-      const val=(g.value==null?0:g.value);
-      h+='<div class=row><div class=rn title="'+esc(g.name)+'">'+esc(g.name)+'</div><div class=bar><div class="barf soft" style="width:'+(val*10)+'%"></div></div><div class=rv>'+(g.value==null?'–':g.value)+'<span class=u>/10</span></div></div>';
-    }
-    h+='</div></div>';
-  }
-  h+='<div class=disc>등급값(1~10)은 전국 대비 상대 위치입니다. 지표별로 높음/낮음의 의미가 달라, 종합판정은 증감률↑=양호·노후율↑=쇠퇴 해석을 적용한 잠정치이며 공식 범례 확정 후 보강합니다.</div></div>';
+  // 3부문 상세 등급 — 진단 응답을 붙잡지 않도록 화면을 먼저 그리고 /api/grades로 따로 채운다
+  h+='<div class=card><div class=chead><div class=ct2><span class=ci2>'+IC.grid+'</span>쇠퇴진단 지표 상세</div><div style="display:flex;align-items:center;gap:8px"><span class=cn id=gdmeta>'+esc(d.grade_area||'')+' · '+esc(d.grade_year)+'</span><button class="pdfmini no-print" onclick="printOne(this.closest(\'.card\'))">'+IC.dl+' PDF</button></div></div>'
+    +'<div id=gradedetail><div class=loading><div class=spin></div>상세 등급 지표를 불러오는 중…</div></div>'
+    +'<div class=disc>등급값(1~10)은 전국 대비 상대 위치입니다. 지표별로 높음/낮음의 의미가 달라, 종합판정은 증감률↑=양호·노후율↑=쇠퇴 해석을 적용한 잠정치이며 공식 범례 확정 후 보강합니다.</div></div>';
 
   // 건축물대장 표제부(자동 연동)
   const bd=d.building;
@@ -972,8 +1151,9 @@ function render(d){
 
   out.innerHTML=h;
 
-  // 연도별 실측 추이 그래프 비동기 로드(KOSIS)
+  // 화면을 그린 뒤 무거운 것들을 비동기로 채운다 (KOSIS 추이 / 상세 등급 40개)
   loadTrends(d);
+  loadGrades(d);
 
   // Leaflet 지도 (일반/위성 토글 + 클릭 진단 + 반경원)
   try{
@@ -1009,7 +1189,8 @@ function render(d){
           }catch(e){rv.innerHTML='<div style="padding:20px;color:var(--n400);font-size:13px">로드뷰를 표시할 수 없습니다.</div>';}
         });
       }else{
-        rv.innerHTML='<div style="padding:20px;color:var(--n400);font-size:13px">로드뷰 키가 설정되지 않았습니다. 아래 딥링크로 확인하세요.</div>';
+        // 키 미설정과 SDK 로드 실패(도메인 미등록·네트워크)를 구분하지 못하므로 단정하지 않는다
+        rv.innerHTML='<div style="padding:20px;color:var(--n400);font-size:13px">카카오 지도 SDK를 불러오지 못했습니다(키 미설정 또는 도메인 미등록). 아래 \'카카오 로드뷰 열기\'로 확인하세요.</div>';
       }
     }
   }catch(e){}
@@ -1029,21 +1210,23 @@ function finishDraw(){ var st2=document.getElementById('drawstat'); if(_polyPts.
 function clearDraw(silent){ _polyPts=[]; if(_map){ if(_polyLine)_map.removeLayer(_polyLine); if(_polyLayer)_map.removeLayer(_polyLayer); if(_vtxLayer)_map.removeLayer(_vtxLayer); try{_map.doubleClickZoom.enable();}catch(e){}} _polyLine=null;_polyLayer=null;_vtxLayer=null;_zoneCentroid=null;_zoneRadius=null; if(!silent){_drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); var st=document.getElementById('drawstat'); if(st)st.textContent='';} _renderZoneInfo(false); _updateDrawBtns(); }
 function _renderZoneInfo(closed){ var el=document.getElementById('drawinfo'); if(!el)return; if(!_polyPts.length){el.innerHTML='';var s0=document.getElementById('drawstat');if(s0&&!_drawMode)s0.textContent='';return;} var c=_centroid(_polyPts); _zoneCentroid=c; var mx=0; _polyPts.forEach(function(p){mx=Math.max(mx,_distM(c,p));}); _zoneRadius=Math.min(3000,Math.max(300,Math.round(mx))); var area=closed?_polyArea(_polyPts):0; el.innerHTML='<b>꼭짓점</b> '+_polyPts.length+'개'+(closed?(' · <b>면적</b> '+_fmtArea(area)+' · <b>중심</b> '+c[0].toFixed(5)+', '+c[1].toFixed(5)+' · <b>분석반경</b> '+_zoneRadius+'m'):' (그리는 중…)'); }
 function _updateDrawBtns(){ var closed=!!_polyLayer; var d0=document.getElementById('btnDraw'),u=document.getElementById('btnUndo'),f=document.getElementById('btnFinish'),a=document.getElementById('btnAnalyze'),s=document.getElementById('btnSave'); if(d0)d0.style.display=_drawMode?'none':''; if(u)u.style.display=(_drawMode&&_polyPts.length>=1)?'':'none'; if(f)f.style.display=(_drawMode&&_polyPts.length>=3)?'':'none'; if(a)a.style.display=closed?'':'none'; if(s)s.style.display=closed?'':'none'; }
-async function analyzeZone(){ if(!_zoneCentroid){alert('먼저 구역계를 완성하세요.');return;} RADIUS=_zoneRadius||RADIUS; await runAt(_zoneCentroid[0],_zoneCentroid[1]); }
+async function analyzeZone(){
+  if(!_zoneCentroid||_polyPts.length<3){alert('먼저 구역계를 완성하세요.');return;}
+  RADIUS=_zoneRadius||RADIUS;
+  // 꼭짓점을 그대로 보낸다 → 서버가 원으로 받아온 뒤 폴리곤 내부 점포만 걸러낸다
+  const p=_polyPts.map(function(q){return q[0].toFixed(6)+','+q[1].toFixed(6);}).join(';');
+  const d=await _diagnose('/api/diagnose?lat='+_zoneCentroid[0]+'&lon='+_zoneCentroid[1]
+    +'&radius='+RADIUS+'&poly='+encodeURIComponent(p),'구역계 내부를 집계하는 중…');
+  if(d&&d.address) document.getElementById('addr').value=d.address;
+}
 function saveZone(){ if(!_polyPts.length){alert('저장할 구역계가 없습니다.');return;} var name=prompt('구역계 이름 (예: 산청 사업구역 2026)'); if(!name)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); z[name]={pts:_polyPts,addr:document.getElementById('addr').value,ts:Date.now()}; localStorage.setItem('soetae_zones',JSON.stringify(z)); _refreshZoneList(); alert('저장됨: '+name); }
 function _refreshZoneList(){ var sel=document.getElementById('zoneSel'); if(!sel)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var ns=Object.keys(z); sel.innerHTML='<option value="">저장된 구역계… ('+ns.length+')</option>'+ns.map(function(n){return '<option value="'+esc(n)+'">'+esc(n)+'</option>';}).join(''); }
 function loadZone(name){ if(!name||!_map)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var zz=z[name]; if(!zz)return; _polyPts=zz.pts.slice(); if(zz.addr)document.getElementById('addr').value=zz.addr; _drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); if(_vtxLayer){_map.removeLayer(_vtxLayer);_vtxLayer=null;} _drawPolygon(); }
 
 async function runAt(lat, lon){
   RADIUS = RADIUS || 500;
-  out.innerHTML='<div class="card"><div class=loading><div class=spin></div>선택 지점을 진단하는 중…</div></div>';
-  out.scrollIntoView({behavior:'smooth',block:'start'});
-  try{
-    const r=await fetch('/api/diagnose?lat='+lat+'&lon='+lon+'&radius='+RADIUS);
-    const d=await r.json();
-    if(d.error){out.innerHTML='<div class=err>'+esc(d.error)+'</div>';}
-    else{ if(d.address) document.getElementById('addr').value=d.address; render(d); }
-  }catch(e){out.innerHTML='<div class=err>요청 실패: '+esc(e)+'</div>';}
+  const d=await _diagnose('/api/diagnose?lat='+lat+'&lon='+lon+'&radius='+RADIUS,'선택 지점을 진단하는 중…');
+  if(d&&d.address) document.getElementById('addr').value=d.address;
 }
 </script></div></body></html>"""
 

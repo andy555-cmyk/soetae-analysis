@@ -12,15 +12,24 @@ def _get(url, **kw):
 
 def geocode(address: str):
     if config.VWORLD_KEY:
-        r = _get("https://api.vworld.kr/req/address", params={
-            "service": "address", "request": "getcoord", "version": "2.0",
-            "crs": "epsg:4326", "type": "road" if _has_road(address) else "parcel",
-            "address": address, "format": "json", "key": config.VWORLD_KEY,
-        }, headers={"Referer": "http://localhost"})
+        # VWorld는 컨테이너 재시작 직후 RemoteDisconnected가 간헐 발생한다(미결 9).
+        # 예외를 그대로 올리면 Kakao 폴백을 못 타고 진단 자체가 실패하므로 여기서 삼킨다.
         try:
-            d = r.json()
-        except Exception:
-            d = {"_raw": r.text[:200]}
+            r = _get("https://api.vworld.kr/req/address", params={
+                "service": "address", "request": "getcoord", "version": "2.0",
+                "crs": "epsg:4326", "type": "road" if _has_road(address) else "parcel",
+                "address": address, "format": "json", "key": config.VWORLD_KEY,
+            }, headers={"Referer": "http://localhost"})
+        except Exception as e:
+            globals()["_LAST_VWORLD_DEBUG"] = {"status": "EXCEPTION", "error": str(e)[:160]}
+            r = None
+        if r is not None:
+            try:
+                d = r.json()
+            except Exception:
+                d = {"_raw": r.text[:200]}
+        else:
+            d = {}
         resp = d.get("response", {})
         if resp.get("status") == "OK":
             p = resp["result"]["point"]
@@ -29,8 +38,9 @@ def geocode(address: str):
                     "sido": s.get("level1"), "sigungu": s.get("level2"),
                     "emd": s.get("level4L"), "ldongCd": s.get("level4LC"), "source": "vworld"}
         # 진단: VWorld가 OK가 아니면 실제 상태/메시지를 노출
-        globals()["_LAST_VWORLD_DEBUG"] = {"status": resp.get("status"),
-            "error": resp.get("error"), "raw": d.get("_raw"), "http": r.status_code}
+        if r is not None:
+            globals()["_LAST_VWORLD_DEBUG"] = {"status": resp.get("status"),
+                "error": resp.get("error"), "raw": d.get("_raw"), "http": r.status_code}
     if config.KAKAO_REST_KEY:
         r = _get("https://dapi.kakao.com/v2/local/search/address.json",
             headers={"Authorization": f"KakaoAK {config.KAKAO_REST_KEY}"},
