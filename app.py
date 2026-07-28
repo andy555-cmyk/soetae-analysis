@@ -308,6 +308,9 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
             "diagnosis":verdict, "tags":tags, "no_grade":no_grade, "building":bld,
             "grade_area":geo.get("sigungu"),
             "grade_year":year_used, "year_requested":year, "year_note":year_note,
+            # 어느 지오코더가 응답했는지(vworld / kakao / vworld_rev). VWorld 간헐 실패 시
+            # 카카오 폴백이 실제로 물렸는지 확인할 방법이 이것뿐이다(미결 9).
+            "geocoder": geo.get("source"),
             "sigungu_code": signgu}
             # grades_by_sector(상세 40개)는 응답에 싣지 않는다 → 화면을 먼저 그리고 /api/grades가 채운다
 
