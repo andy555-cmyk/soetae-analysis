@@ -165,6 +165,10 @@ def compute_verdict(grades, real=None, pop_legal=None):
             ("노후건축물비율", "노후주택비율"), "노후건축물비율"),
     ]
     decline_count = sum(1 for i in indicators if i["is_decline"])
+    # 법정 확정(직접판정)과 단순 신호를 섞지 않는다. 시행령은 "3개 기준 중 2개 이상 충족"이고,
+    # 사업체는 시계열이 없어 신호에 그치므로 이걸 한 숫자로 합치면 법정 요건을 과대 표시하게 된다.
+    legal_met = sum(1 for i in indicators if i.get("verdict_label") == "법정 충족")
+    legal_declining = legal_met >= 2
     letters = [i["letter"] for i in indicators]
     if decline_count >= 3:
         overall = "E"
@@ -190,6 +194,8 @@ def compute_verdict(grades, real=None, pop_legal=None):
         "overall_grade": overall,
         "overall_label": GRADE_LABEL.get(overall, "미상"),
         "decline_count": decline_count,
+        "legal_met": legal_met,
+        "legal_declining": legal_declining,
         "is_declining": decline_count >= 2,
         "indicators": indicators,
         "real_used": real_used,
@@ -1063,9 +1069,12 @@ function coreSummary(d){
   if(biz&&biz.display_value!=null) seg.push('사업체 '+(biz.is_decline?'감소':'유지·증가')+' <b>'+biz.display_value+(biz.mode==='실측'?(biz.display_unit||''):'')+'</b>');
   var bldSeg='';
   if(bd&&bd.approved_year){ var age=new Date().getFullYear()-bd.approved_year; bldSeg=' 대상 건물은 사용승인 <b>'+bd.approved_year+'년</b>(노후 '+age+'년, '+esc(bd.purpose||'용도 미상')+')입니다.'; }
-  var lead='<div class=clead><b>'+esc(d.sigungu||'')+' '+esc(d.emd||'')+'</b> 일대는 '+esc(d.grade_year)+'년 기준 '+(seg.length?seg.join(', '):'주요 지표')+'로 나타났습니다. 3대 쇠퇴진단지표 중 <b>'+dg.decline_count+'개</b>가 '+(dg.real_used?'쇠퇴 신호':'쇠퇴 우세(잠정)')+'이며, 종합 <b>'+esc(dg.overall_grade)+'등급('+esc(dg.overall_label)+')</b>으로 진단됩니다.'+bldSeg+'</div>';
+  var cnt = dg.legal_declining
+    ? ('3대 기준 중 <b>'+dg.legal_met+'개</b>가 법정 직접판정으로 충족되어 <b>법정 쇠퇴지역 요건</b>에 해당하며')
+    : ('법정 직접판정 충족 <b>'+(dg.legal_met||0)+'개</b> · 쇠퇴 신호 <b>'+dg.decline_count+'개</b>로');
+  var lead='<div class=clead><b>'+esc(d.sigungu||'')+' '+esc(d.emd||'')+'</b> 일대는 '+esc(d.grade_year)+'년 기준 '+(seg.length?seg.join(', '):'주요 지표')+'로 나타났습니다. '+cnt+', 종합 <b>'+esc(dg.overall_grade)+'등급('+esc(dg.overall_label)+')</b>으로 진단됩니다.'+bldSeg+'</div>';
   var next;
-  if(bad){ next='<div class=cnext><b>다음 단계</b> — 2개 이상 쇠퇴 신호로 「도시재생 활성화 및 지원에 관한 특별법」상 활성화지역 지정 검토 대상에 해당할 수 있습니다. 이 진단을 근거로 ① 대상지 컨셉·비전 도출, ② 잠재력 지표(자산·접근성·생활편의) 분석, ③ 교통·토지·안전 확장 분석을 같은 구역계에 얹어 종합 마스터플랜으로 발전시킬 수 있습니다.</div>'; }
+  if(dg.legal_declining){ next='<div class=cnext><b>다음 단계</b> — 「도시재생 활성화 및 지원에 관한 특별법 시행령」 제17조의 3개 기준 중 2개 이상을 직접 판정으로 충족해 활성화지역 지정 검토 대상에 해당합니다. 이 진단을 근거로 ① 대상지 컨셉·비전 도출, ② 잠재력 지표(자산·접근성·생활편의) 분석, ③ 교통·토지·안전 확장 분석을 같은 구역계에 얹어 종합 마스터플랜으로 발전시킬 수 있습니다.</div>'; }
   else { next='<div class=cnext><b>다음 단계</b> — 정량 쇠퇴 신호는 크지 않으나 개별 지표가 낮은 항목은 선제 관리 대상입니다. 상권·빈점포 추이와 함께 대상지 컨셉을 도출하고, 필요 시 교통·토지·안전 확장 분석을 같은 구역계에 추가하세요.</div>'; }
   return '<div class="coresum"><div class=ch><span class=cic>'+IC.grid+'</span><span class=ct>종합 핵심 진단</span>'+badge+'</div>'+lead+cells+next+'</div>';
 }
@@ -1101,8 +1110,14 @@ function render(d){
       +'<div class=mid><div class=rt><h2>'+esc(d.sigungu||'')+' '+esc(d.emd||'')+'</h2>'
       +'<span class=sub>기준연도 '+esc(d.grade_year)+' · <span class=live>실데이터</span> · '+esc(d.address)+'</span></div>'
       +'<div class=verdict>';
-    if(bad){h+='<span class=vkey>쇠퇴지역 진단</span><span class=vsub>— 3대 지표 중 <strong>'+dg.decline_count+'개</strong> '+(dg.real_used?'쇠퇴 신호 (활성화지역 검토 대상)':'쇠퇴 우세 (잠정 · 활성화지역 검토)')+'</span>';}
-    else{h+='<span class=vkey>정상 범위</span><span class=vsub>— 3대 지표 중 '+dg.decline_count+'개 '+(dg.real_used?'쇠퇴 신호':'쇠퇴 우세')+' (쇠퇴 기준 미달)</span>';}
+    if(dg.legal_declining){
+      h+='<span class=vkey>법정 쇠퇴지역 요건 충족</span><span class=vsub>— 3대 기준 중 <strong>'+dg.legal_met+'개</strong> 법정 직접판정 충족 (2개 이상 → 활성화지역 지정 검토 대상)</span>';
+    }else if(bad){
+      var _sig=dg.decline_count-(dg.legal_met||0);
+      h+='<span class=vkey>쇠퇴 신호 우세</span><span class=vsub>— 법정 확정 <strong>'+(dg.legal_met||0)+'개</strong>'+(_sig>0?(' · 추가 쇠퇴 신호 '+_sig+'개'):'')+' (법정 요건 2개에는 미달)</span>';
+    }else{
+      h+='<span class=vkey>정상 범위</span><span class=vsub>— 법정 확정 '+(dg.legal_met||0)+'개 · 쇠퇴 신호 '+dg.decline_count+'개 (쇠퇴 기준 미달)</span>';
+    }
     h+='</div></div>'
       +'<div class=gradebadge style="background:'+GC[dg.overall_grade]+'">종합 '+esc(dg.overall_grade)+'등급<span class=gl>'+esc(dg.overall_label)+'</span></div>'
       +'</div>';
