@@ -124,3 +124,43 @@ def find_value(values, *keys):
             if nk in _norm(v.get("name")):
                 return v.get("value"), v.get("name"), v.get("unit")
     return None, None, None
+
+# --- 노후건축물비율(VALUE00037) 단일 지표 이상치 폴백 ------------------------
+# 산청 2023처럼 '값은 있는데 원자료가 결함'인 경우를 잡는다. 이 한 지표에만 적용한다
+# (다른 지표까지 인접연도 스캔을 걸면 호출 수가 급증한다). 조회는 연도별로 캐싱한다.
+_OLD_BLDG_CODE = "VALUE00037"
+_OB_YEAR_CACHE = {}   # (signgu_cd, year) -> value(float) | None
+
+def _old_building_value(signgu_cd, year):
+    """VALUE00037 단일 연도 조회(캐시). 값 없으면 None."""
+    k = (str(signgu_cd), str(year))
+    if k in _OB_YEAR_CACHE:
+        return _OB_YEAR_CACHE[k]
+    base = _pick_base(signgu_cd, year)
+    v = _num((_body(base, _OLD_BLDG_CODE, signgu_cd, year) or {}).get("value")) if base else None
+    _OB_YEAR_CACHE[k] = v
+    return v
+
+def old_building_robust(signgu_cd, year):
+    """VALUE00037(노후건축물비율)만 대상. 요청연도 값이 인접연도(요청연도 제외) 대비
+    이상치면 가장 가까운 정상 연도 값으로 폴백한다.
+    반환 {"value","used_year","year_note"}. 정상/판정불가면 year_note="" 이고 원래 값 유지."""
+    try:
+        y = int(year)
+    except (TypeError, ValueError):
+        return {"value": None, "used_year": str(year), "year_note": ""}
+    vy = _old_building_value(signgu_cd, y)
+    neigh = []
+    for ny in (y + 1, y - 1, y - 2):        # 요청연도 y는 제외
+        nv = _old_building_value(signgu_cd, ny)
+        if nv is not None:
+            neigh.append((ny, nv))
+    if vy is None or len(neigh) < 2:        # 판정 불가 → 폴백 금지, 원래 값 유지
+        return {"value": vy, "used_year": str(y), "year_note": ""}
+    import statistics
+    med = statistics.median([nv for _, nv in neigh])
+    if med and abs(vy - med) / med > 0.5:   # 인접값 대비 50% 초과 이탈 = 결함
+        by, bv = min(neigh, key=lambda t: abs(t[0] - y))
+        return {"value": bv, "used_year": str(by),
+                "year_note": f"{y}년 노후건축물비율 원자료 결함 → {by}년 값 사용"}
+    return {"value": vy, "used_year": str(y), "year_note": ""}

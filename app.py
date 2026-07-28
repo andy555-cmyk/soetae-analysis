@@ -334,6 +334,18 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
                     year_note = (f"{year}년 노후건축물비율 실측을 두 번 조회했으나 받지 못해 "
                                  f"{alt}년 기준으로 진단했습니다. (법정 직접판정이 가능한 유일한 지표입니다)")
                     break
+        # 노후건축물비율(VALUE00037) 이상치 폴백 — 값은 있는데 원자료가 결함인 경우(산청 2023).
+        # 위 missing 폴백이 못 잡는 케이스다. 이 지표 하나만, 전체 연도가 아니라 인접연도만 조회한다.
+        try:
+            _ob = decline_idx.old_building_robust(signgu, year_used)
+        except Exception:
+            _ob = None
+        if _ob and _ob.get("year_note") and _ob.get("value") is not None:
+            for _v in idx_vals:
+                if "노후건축물비율" in (_v.get("name") or ""):
+                    _v["value"] = _ob["value"]
+                    break
+            year_note = ((year_note + " ") if year_note else "") + _ob["year_note"]
     gonga = next((int(g["value"]) for g in grades if "공가율" in (g["mean"] or "")), None)
     vac["gonga"] = gonga
     # 인구는 KOSIS 30년 시계열로 법정 직접판정을 시도한다(실패 시 None → 기존 신호 표기로 폴백)
