@@ -74,3 +74,50 @@ def trends(sigungu_code, start_year=2014, end_year=2023):
         "business": [],      # 전국사업체조사(시도 분리) 연동 예정
         "old_building": [],  # 노후주택/건축물 연동 예정
     }
+
+
+# --- 법정 인구 쇠퇴 판정 ---------------------------------------------------
+# 「도시재생 활성화 및 지원에 관한 특별법 시행령」 제17조 인구 기준:
+#   ① 최근 30년간 가장 많았던 시기의 인구 대비 20% 이상 감소, 또는
+#   ② 최근 5년간 3년 연속 감소
+# 둘 중 하나면 충족.
+# 그동안은 단일 기간 변화율만 있어 "감소 추세" 신호로만 표시했는데(의사결정 F-3),
+# KOSIS 주민등록인구(DT_1B040A3)가 1992년부터 제공되는 것을 실측 확인해 ①을 직접 계산할 수 있게 됐다.
+LEGAL_POP_DROP_PCT = 20.0
+LEGAL_SPAN_YEARS = 30
+LEGAL_MIN_SAMPLE = 10      # 이보다 짧으면 법정 판정을 하지 않는다(억지 판정 금지)
+
+def population_legal(sigungu_code, end_year=2023, span=LEGAL_SPAN_YEARS):
+    """인구 기준 법정 판정. 시계열이 부족하면 None → 호출부가 기존 '감소 추세' 표기로 폴백."""
+    try:
+        series = population_series(sigungu_code, int(end_year) - span + 1, int(end_year))
+    except (TypeError, ValueError):
+        return None
+    if len(series) < LEGAL_MIN_SAMPLE:
+        return None
+    peak = max(series, key=lambda p: p["value"])
+    last = series[-1]
+    drop_pct = ((peak["value"] - last["value"]) / peak["value"] * 100.0) if peak["value"] else 0.0
+
+    # ② 최근 5년간 3년 연속 감소.
+    # 최근 5개 연도값(= 전년 대비 변화 4회) 안에서 연속 감소 구간의 최대 길이를 본다.
+    # 6개 값(변화 5회)으로 잡으면 "최근 6년"이 되어 법정보다 느슨해진다 —
+    # 쇠퇴 판정을 과하게 내리는 방향이므로 좁은 쪽을 택한다.
+    tail = series[-5:]
+    run = best = 0
+    for a, b in zip(tail, tail[1:]):
+        run = run + 1 if b["value"] < a["value"] else 0
+        best = max(best, run)
+
+    by_drop = drop_pct >= LEGAL_POP_DROP_PCT
+    by_run = best >= 3
+    return {
+        "years": f'{series[0]["year"]}~{last["year"]}',
+        "span_used": len(series),
+        "peak_year": peak["year"], "peak_value": peak["value"],
+        "last_year": last["year"], "last_value": last["value"],
+        "drop_pct": round(drop_pct, 1),
+        "consecutive_decline": best,
+        "met_by_drop": by_drop, "met_by_run": by_run,
+        "met": by_drop or by_run,
+    }

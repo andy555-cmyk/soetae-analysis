@@ -92,6 +92,31 @@ def _band_real_old(v):
     if v >= 40: return ("B", "주의", False)
     return ("A", "양호", False)
 
+def _band_legal_pop(drop, met):
+    """인구 법정 판정 표시 밴드. drop=30년 최대 대비 감소율(%), 높을수록 쇠퇴."""
+    if not met:
+        return ("B", "주의", False) if drop >= 10 else ("A", "양호", False)
+    if drop >= 40: return ("E", "쇠퇴 심각", True)
+    if drop >= 30: return ("D", "쇠퇴 진행", True)
+    return ("C", "경계", True)
+
+def _mk_pop_legal(pl):
+    """KOSIS 30년 시계열로 인구 기준을 '법정 직접판정'한 지표. 시행령 제17조."""
+    letter, status, dec = _band_legal_pop(pl["drop_pct"], pl["met"])
+    peak = f'{pl["peak_year"]}년 {int(pl["peak_value"]):,}명'
+    if pl["met_by_drop"]:
+        crit = f'최근 30년 최대({peak}) 대비 {pl["drop_pct"]}% 감소. 법정 기준 20% 이상 → 충족.'
+    elif pl["met_by_run"]:
+        crit = f'최근 5년 중 {pl["consecutive_decline"]}년 연속 감소. 법정 기준 3년 연속 → 충족.'
+    else:
+        crit = (f'최근 30년 최대({peak}) 대비 {pl["drop_pct"]}% 감소, 연속 감소 {pl["consecutive_decline"]}년. '
+                f'법정 기준(20% 이상 또는 3년 연속) 미달.')
+    return {"code":"POP", "label":"인구 변화", "source_name":f'주민등록인구 {pl["years"]} · KOSIS',
+            "mode":"실측", "verdict_label":("법정 충족" if pl["met"] else "법정 미충족"),
+            "display_value":pl["drop_pct"], "display_unit":"%",
+            "grade":None, "letter":letter, "status":status, "is_decline":dec,
+            "direction":"legal_pop", "criterion":crit, "legal":pl}
+
 def _mk(code, label, direction, real, grade_v, grade_name, real_keys, grade_default):
     """지표 1개 구성. 실측값(real) 있으면 법정 기준으로, 없으면 등급기반으로."""
     rv, rname, runit = decline_idx.find_value(real, *real_keys) if real else (None, None, None)
@@ -122,15 +147,18 @@ def _mk(code, label, direction, real, grade_v, grade_name, real_keys, grade_defa
             "grade":grade_v, "letter":letter, "status":status, "is_decline":dec,
             "direction":direction, "criterion":crit}
 
-def compute_verdict(grades, real=None):
-    """3대 지표 종합판정. 실측 지표값(real) 있으면 법정 기준 판정, 없으면 전국 상대등급 잠정."""
+def compute_verdict(grades, real=None, pop_legal=None):
+    """3대 지표 종합판정.
+    pop_legal(KOSIS 30년 시계열 판정)이 있으면 인구는 법정 직접판정으로 대체한다."""
     pop_g, pop_gn = _find_grade(grades, "인구변화율(주민등록", "인구순이동률", "인구변화율")
     biz_g, biz_gn = _find_grade(grades, "총사업체수증감률", "총종사자수증감률")
     bld_g, bld_gn = _find_grade(grades, "노후건축물비율", "노후주택비율")
 
+    pop_ind = _mk_pop_legal(pop_legal) if pop_legal else _mk(
+        "POP", "인구 변화", "increase", real, pop_g, pop_gn,
+        ("인구변화율(주민등록", "인구순이동률", "인구변화율"), "인구변화율")
     indicators = [
-        _mk("POP", "인구 변화", "increase", real, pop_g, pop_gn,
-            ("인구변화율(주민등록", "인구순이동률", "인구변화율"), "인구변화율"),
+        pop_ind,
         _mk("BIZ", "사업체 변화", "increase", real, biz_g, biz_gn,
             ("총사업체수증감", "총종사자수증감"), "총사업체수증감율"),
         _mk("BLDG", "노후 건축물", "old", real, bld_g, bld_gn,
@@ -148,7 +176,14 @@ def compute_verdict(grades, real=None):
         overall = "A" if all(l == "A" for l in letters if l != "–") and "–" not in letters else "B"
     real_used = any(i["mode"] == "실측" for i in indicators)
     if real_used:
-        note = "쇠퇴진단 실측지표 기반. 노후건축물비율은 법정 50% 기준으로 직접 판정하고, 인구·사업체는 실측 기간 변화율의 감소 방향을 쇠퇴 신호로 표시했습니다. 법정 쇠퇴지역(최근 30년·10년 최대 대비 누적 감소) 최종 확정은 지표 시계열 원본 연동이 필요합니다."
+        if pop_legal:
+            note = ("쇠퇴진단 실측지표 + KOSIS 주민등록인구 시계열 기반. "
+                    "인구(최근 30년 최대 대비 감소율 또는 3년 연속 감소)와 노후건축물(20년 이상 50%)은 "
+                    "「도시재생 활성화 및 지원에 관한 특별법 시행령」 제17조 기준으로 직접 판정했습니다. "
+                    "사업체는 시계열 원본이 없어 실측 기간 변화율의 감소 방향만 쇠퇴 신호로 표시합니다. "
+                    "법정 쇠퇴지역은 3개 기준 중 2개 이상 충족 시 해당합니다.")
+        else:
+            note = "쇠퇴진단 실측지표 기반. 노후건축물비율은 법정 50% 기준으로 직접 판정하고, 인구·사업체는 실측 기간 변화율의 감소 방향을 쇠퇴 신호로 표시했습니다. 법정 쇠퇴지역(최근 30년·10년 최대 대비 누적 감소) 최종 확정은 지표 시계열 원본 연동이 필요합니다."
     else:
         note = "전국 상대등급(1~10) 기반 잠정 종합판정입니다. 증감률↑=양호, 노후율↑=쇠퇴로 해석했으며, 법정 활성화지역 지정 여부는 원본 증감률 데이터 연동 후 확정됩니다."
     return {
@@ -295,7 +330,14 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
                     break
     gonga = next((int(g["value"]) for g in grades if "공가율" in (g["mean"] or "")), None)
     vac["gonga"] = gonga
-    verdict = compute_verdict(grades, idx_vals) if (grades or idx_vals) else None
+    # 인구는 KOSIS 30년 시계열로 법정 직접판정을 시도한다(실패 시 None → 기존 신호 표기로 폴백)
+    pop_legal = None
+    if signgu:
+        try:
+            pop_legal = kosis.population_legal(signgu, year_used)
+        except Exception:
+            pop_legal = None
+    verdict = compute_verdict(grades, idx_vals, pop_legal) if (grades or idx_vals) else None
     tags = compute_tags(comm, grades, verdict)
     no_grade = (bool(signgu) and not grades)  # 시군구는 잡혔으나 등급 데이터 미제공(예: 울산 일부)
     try:
@@ -310,7 +352,7 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
             "grade_year":year_used, "year_requested":year, "year_note":year_note,
             # 어느 지오코더가 응답했는지(vworld / kakao / vworld_rev). VWorld 간헐 실패 시
             # 카카오 폴백이 실제로 물렸는지 확인할 방법이 이것뿐이다(미결 9).
-            "geocoder": geo.get("source"),
+            "geocoder": geo.get("source"), "pop_legal": pop_legal,
             "sigungu_code": signgu}
             # grades_by_sector(상세 40개)는 응답에 싣지 않는다 → 화면을 먼저 그리고 /api/grades가 채운다
 
@@ -584,7 +626,13 @@ input#addr::placeholder{color:var(--n400)}
 .zonesum.warnfb{background:var(--red50);border-color:var(--red200);color:var(--red700)}
 .drawinfo b{color:var(--fg);font-weight:700}
 .mapcard.drawing #map{cursor:crosshair}
-.anatabs{display:flex;flex-wrap:wrap;gap:6px;background:var(--n100);border:1px solid var(--n200);border-radius:12px;padding:4px;margin:0 0 20px}
+.anatabs{display:flex;flex-wrap:wrap;gap:6px;background:var(--n100);border:1px solid var(--n200);border-radius:12px;padding:4px;margin:0 0 12px}
+.tabpanel{display:flex;flex-direction:column;gap:24px}
+.anascope{display:flex;align-items:center;flex-wrap:wrap;gap:6px;background:var(--n50);border:1px solid var(--n200);border-radius:10px;padding:10px 14px;margin:0 0 8px;font-size:12.5px;color:var(--n700)}
+.anascope .asi{color:var(--n500);display:inline-flex}
+.anascope b{font-weight:700;color:var(--fg)}
+.anascope .assep{color:var(--n300)}
+.anascope .asnote{margin-left:auto;color:var(--n500)}
 .anatab{border:0;background:transparent;font-family:inherit;font-size:14px;font-weight:600;color:var(--n600);border-radius:9px;padding:9px 16px;cursor:pointer;display:inline-flex;align-items:center;gap:7px}
 .anatab.on{background:var(--card);color:var(--fg);box-shadow:var(--shadow)}
 .anatab.soon{color:var(--n500)}
@@ -680,7 +728,7 @@ input#addr::placeholder{color:var(--n400)}
   .wrap{max-width:100%;padding:0}
   #out{gap:14px}
   .card,.summary,.indcard,.mapcard{box-shadow:none;break-inside:avoid}
-  body.print-one #out > :not(.print-target){display:none !important}
+  body.print-one #out .tabpanel > :not(.print-target){display:none !important}
   body.print-one .footer{display:none !important}
 }
 
@@ -874,6 +922,10 @@ function donut(catObj,totalStores){
 function meter(ind){
   if(ind.mode!=='실측' || ind.display_value==null) return '';
   var v=ind.display_value, dec=ind.is_decline;
+  if(ind.direction==='legal_pop'){
+    var lp=Math.max(0,Math.min(100,v)), lc=dec?'var(--gE)':'var(--gA)';
+    return '<div class=meter><div class=mtrack><div class=mfill style="width:'+lp+'%;background:'+lc+'"></div><div class=mthr style="left:20%"></div></div><div class=mcap><span>0%</span><span class=mthrlab>법정 20%</span><span>100%</span></div></div>';
+  }
   if(ind.direction==='old'){
     var pos=Math.max(0,Math.min(100,v)), col=dec?'var(--gE)':'var(--gA)';
     return '<div class=meter><div class=mtrack><div class=mfill style="width:'+pos+'%;background:'+col+'"></div><div class=mthr style="left:50%"></div></div><div class=mcap><span>0%</span><span class=mthrlab>법정 50%</span><span>100%</span></div></div>';
@@ -883,9 +935,31 @@ function meter(ind){
 }
 
 // ── 분석 유형 탭 (구역계 공통입력 · 확장 골격) ──
-function tabBar(active){ var t=['쇠퇴분석','교통분석','토지분석','안전·범죄','종합분석']; var s='<div class="anatabs no-print">'; for(var i=0;i<t.length;i++){ s+='<button class="anatab'+(i===active?' on':'')+(i>0?' soon':'')+'" onclick="showTab('+i+')">'+t[i]+(i>0?'<span class=soonbadge>준비중</span>':'')+'</button>'; } return s+'</div>'; }
+function tabBar(active,d){
+  var t=['쇠퇴분석','교통분석','토지분석','안전·범죄','종합분석'];
+  var s='<div class="anatabs no-print">';
+  for(var i=0;i<t.length;i++){ s+='<button class="anatab'+(i===active?' on':'')+(i>0?' soon':'')+'" onclick="showTab('+i+')">'+t[i]+(i>0?'<span class=soonbadge>준비중</span>':'')+'</button>'; }
+  s+='</div>';
+  // 공통 입력(구역계 또는 대상지)을 탭 위에 고정 표시 — 모든 분석이 같은 구역을 쓴다는 걸 드러낸다
+  if(d){
+    var scope = d.zone&&!d.zone.fallback
+      ? ('구역계 '+d.zone.vertex_count+'각형 · '+d.zone.area_m2.toLocaleString()+' m²')
+      : ('반경 '+_radLabel(d.radius));
+    s+='<div class="anascope no-print"><span class=asi>'+IC.pin+'</span><b>공통 입력</b> '
+      +esc(d.address||'')+' <span class=assep>·</span> '+esc(scope)
+      +'<span class=asnote>아래 탭을 바꿔도 이 구역이 그대로 쓰입니다</span></div>';
+  }
+  return s;
+}
 function placeholderCard(i){ var M=[null,{t:'교통분석',d:'도로 위계(대로·중로·소로·이면도로), 골목 관통형/막다른형, 도로폭, 불법주차 대수, 주변 산단·대형차 통행량, 법적 검토 API',n:'로드맵 확장 ①'},{t:'토지분석',d:'국유지·구유지·사유지 구분, 소유주체(국토부·군) 확인, 주차장 조성 가능 필지 도출·면수 산정',n:'로드맵 확장 ②'},{t:'안전·범죄 분석',d:'범죄율, 생활안전지도 안전등급, 교통사고 다발지점 — CPTED(범죄예방 환경설계) 사업 근거',n:'로드맵 확장 ③'},{t:'종합분석',d:'쇠퇴·교통·토지·안전 종합 → 인사이트 → 아이템(자사 제안서 학습) → 지도 접점 → 마스터플랜',n:'로드맵 최종 · 올해 목표'}][i]; return '<div class="card soonpanel"><div class=soonhead><span class=soonic>'+IC.grid+'</span><div><div class=soontitle>'+esc(M.t)+'</div><div class=soonsub>'+esc(M.n)+' · 준비 중</div></div></div><div class=soondesc><b>예정 항목</b><br>'+esc(M.d)+'</div><div class=soonnote>구역계 입력값을 그대로 공유해, 같은 구역에 이 분석을 추가하는 방식으로 확장됩니다 (별도 대시보드가 아니라 탭).</div></div>'; }
-function showTab(i){ if(i===0){ if(window._lastD)render(window._lastD); return; } var out=document.getElementById('out'); out.innerHTML=tabBar(i)+placeholderCard(i); out.scrollIntoView({behavior:'smooth',block:'start'}); }
+// 탭 전환은 표시/숨김만 한다. 예전엔 out.innerHTML을 갈아끼워서 ①준비중 탭을 누르면 진단 결과가
+// 통째로 날아가고 ②돌아올 때 render()가 다시 돌아 /api/grades·/api/trend를 또 호출했다.
+function showTab(i){
+  for(var k=0;k<5;k++){ var p=document.getElementById('panel'+k); if(p) p.style.display=(k===i)?'':'none'; }
+  var bs=document.querySelectorAll('.anatab');
+  for(var k=0;k<bs.length;k++) bs[k].classList.toggle('on', k===i);
+  var o=document.getElementById('out'); if(o) o.scrollIntoView({behavior:'smooth',block:'start'});
+}
 
 // 연도별 실측 추이 영역 차트 (KOSIS 등 실데이터) — 목업 스타일
 function trendChart(series, opts){
@@ -981,7 +1055,11 @@ function coreSummary(d){
   var cells='<div class=csgrid>'+cell(pop)+cell(biz)+cell(bld)+'</div>';
   var seg=[];
   if(bld&&bld.display_value!=null) seg.push('노후건축물 비율 <b>'+bld.display_value+'%</b>'+(bld.mode==='실측'&&bld.is_decline?' (법정 50% 충족)':''));
-  if(pop&&pop.display_value!=null) seg.push('인구 '+(pop.is_decline?'감소':'유지·증가')+' <b>'+pop.display_value+(pop.mode==='실측'?(pop.display_unit||''):'')+'</b>');
+  if(pop&&pop.display_value!=null){
+    seg.push(pop.direction==='legal_pop'
+      ? ('인구 30년 최대 대비 <b>'+pop.display_value+'%</b> 감소'+(pop.is_decline?' (법정 충족)':''))
+      : ('인구 '+(pop.is_decline?'감소':'유지·증가')+' <b>'+pop.display_value+(pop.mode==='실측'?(pop.display_unit||''):'')+'</b>'));
+  }
   if(biz&&biz.display_value!=null) seg.push('사업체 '+(biz.is_decline?'감소':'유지·증가')+' <b>'+biz.display_value+(biz.mode==='실측'?(biz.display_unit||''):'')+'</b>');
   var bldSeg='';
   if(bd&&bd.approved_year){ var age=new Date().getFullYear()-bd.approved_year; bldSeg=' 대상 건물은 사용승인 <b>'+bd.approved_year+'년</b>(노후 '+age+'년, '+esc(bd.purpose||'용도 미상')+')입니다.'; }
@@ -994,7 +1072,7 @@ function coreSummary(d){
 
 function render(d){
   const dg=d.diagnosis, c=d.commercial, v=d.vacancy;
-  let h=''; window._lastD=d; h+=tabBar(0);
+  let h=''; window._lastD=d; h+=tabBar(0,d)+'<div id=panel0 class=tabpanel>';
 
   // 툴바(뒤로 + 전체 PDF)
   h+='<div class="toolbar no-print"><div class=backrow onclick="reset()">'+IC.back+'다른 지역 진단</div>'
@@ -1163,6 +1241,8 @@ function render(d){
     +'<a class=linkc target=_blank rel=noopener href="'+kk+'"><div class=lt>카카오 로드뷰</div><div class=ld>현장 로드뷰·거리 이미지 (네이버 지도도 지원)</div><div class=lg>로드뷰 열기 '+IC.ext+'</div></a>'
     +'</div><div class=cnote>토지이음은 좌표 직접 이동을 지원하지 않아 주소로 검색하세요. 브이월드·로드뷰는 대상지 좌표로 바로 이동합니다.</div></div>';
 
+  h+='</div>';
+  for(var _t=1;_t<5;_t++) h+='<div id=panel'+_t+' class=tabpanel style="display:none">'+placeholderCard(_t)+'</div>';
   out.innerHTML=h;
 
   // 화면을 그린 뒤 무거운 것들을 비동기로 채운다 (KOSIS 추이 / 상세 등급 40개)
