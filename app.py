@@ -625,6 +625,8 @@ input#addr::placeholder{color:var(--n400)}
 .zbtn:hover{border-color:var(--n400)}
 .zbtn.solid{background:var(--red600);border-color:var(--red600);color:#fff}
 .zsel{border:1px solid var(--n200);background:var(--card);color:var(--n700);font-family:inherit;font-size:13px;border-radius:9px;padding:8px 10px}
+.zfile{cursor:pointer;display:inline-flex;align-items:center}
+.zfile input{display:none}
 .drawstat{font-size:12px;color:var(--red700);margin:0 0 8px}
 .drawinfo{font-size:12px;color:var(--n600);margin:0 0 10px}
 .zonesum{background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;padding:12px 14px;margin:0 0 16px;font-size:12.5px;line-height:1.7;color:#7c2d12}
@@ -1167,7 +1169,7 @@ function render(d){
   h+='</div>';
 
   // 지역 위치 지도 (전폭·확대)
-  h+='<div><div class=h3>지역 위치 <span style="font-weight:400;color:var(--n400);font-size:12px">· 클릭=그 지점 재진단 · 구역계 그리기=다각형 분석 · 우측 상단 위성전환</span></div><div class=zonebar><button class=zbtn id=btnDraw onclick="startDraw()">구역계 그리기</button><button class=zbtn id=btnUndo onclick="undoVertex()" style="display:none">← 마지막 점 취소</button><button class="zbtn solid" id=btnFinish onclick="finishDraw()" style="display:none">완료(더블클릭)</button><button class="zbtn solid" id=btnAnalyze onclick="analyzeZone()" style="display:none">이 구역계로 분석</button><button class=zbtn id=btnClear onclick="clearDraw()">초기화</button><select id=zoneSel class=zsel onchange="loadZone(this.value)"><option value="">저장된 구역계…</option></select><button class=zbtn id=btnSave onclick="saveZone()" style="display:none">저장</button></div><div class=drawstat id=drawstat></div><div class=drawinfo id=drawinfo></div><div class=mapcard><div id=map></div></div></div>';
+  h+='<div><div class=h3>지역 위치 <span style="font-weight:400;color:var(--n400);font-size:12px">· 클릭=그 지점 재진단 · 구역계 그리기=다각형 분석 · 우측 상단 위성전환</span></div><div class=zonebar><button class=zbtn id=btnDraw onclick="startDraw()">구역계 그리기</button><button class=zbtn id=btnUndo onclick="undoVertex()" style="display:none">← 마지막 점 취소</button><button class="zbtn solid" id=btnFinish onclick="finishDraw()" style="display:none">완료(더블클릭)</button><button class="zbtn solid" id=btnAnalyze onclick="analyzeZone()" style="display:none">이 구역계로 분석</button><button class=zbtn id=btnClear onclick="clearDraw()">초기화</button><select id=zoneSel class=zsel onchange="loadZone(this.value)"><option value="">저장된 구역계…</option></select><button class=zbtn id=btnSave onclick="saveZone()" style="display:none">저장</button><button class=zbtn id=btnExport onclick="exportZones()">내보내기</button><label class="zbtn zfile">가져오기<input type=file accept="application/json,.json" onchange="importZones(this)"></label></div><div class=drawstat id=drawstat></div><div class=drawinfo id=drawinfo></div><div class=mapcard><div id=map></div></div></div>';
 
   // 현장 로드뷰 (확대)
   h+='<div><div class=h3 style="margin-top:0">현장 로드뷰 <span style="font-weight:400;color:var(--n400);font-size:12px">· 대상지 좌표 자동 삽입</span></div>'
@@ -1330,6 +1332,50 @@ async function analyzeZone(){
 }
 function saveZone(){ if(!_polyPts.length){alert('저장할 구역계가 없습니다.');return;} var name=prompt('구역계 이름 (예: 산청 사업구역 2026)'); if(!name)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); z[name]={pts:_polyPts,addr:document.getElementById('addr').value,ts:Date.now()}; localStorage.setItem('soetae_zones',JSON.stringify(z)); _refreshZoneList(); alert('저장됨: '+name); }
 function _refreshZoneList(){ var sel=document.getElementById('zoneSel'); if(!sel)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var ns=Object.keys(z); sel.innerHTML='<option value="">저장된 구역계… ('+ns.length+')</option>'+ns.map(function(n){return '<option value="'+esc(n)+'">'+esc(n)+'</option>';}).join(''); }
+// 구역계는 브라우저 localStorage에만 있어 캐시를 지우면 사라진다(미결 11).
+// Cloudtype에 영속 디스크를 붙이지 못해 서버 저장은 보류하고, 파일로 내보내/가져오도록 한다.
+// 백업이자 팀 공유 수단이다 — 파일 하나를 건네면 상대 브라우저에 그대로 들어간다.
+function exportZones(){
+  var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}');
+  var n=Object.keys(z).length;
+  if(!n){alert('저장된 구역계가 없습니다. [저장]으로 먼저 등록하세요.');return;}
+  var payload={_type:'soetae_zones', _version:1, _exported:new Date().toISOString(), zones:z};
+  var url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}));
+  var a=document.createElement('a');
+  a.href=url; a.download='구역계_'+n+'건_'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(function(){URL.revokeObjectURL(url);},1000);
+}
+function importZones(inp){
+  var f=inp.files&&inp.files[0]; if(!f)return;
+  var r=new FileReader();
+  r.onload=function(){
+    try{
+      var d=JSON.parse(r.result);
+      var incoming=(d&&d.zones)?d.zones:d;   // 예전 형식(zones 없이 통째)도 받아준다
+      if(!incoming||typeof incoming!=='object') throw new Error('형식을 알 수 없습니다');
+      var cur=JSON.parse(localStorage.getItem('soetae_zones')||'{}');
+      var added=0, renamed=0, skipped=0;
+      for(var k in incoming){
+        var v=incoming[k];
+        if(!v||!v.pts||!v.pts.length){skipped++;continue;}
+        var name=k;
+        if(cur[name]){                       // 이름이 겹치면 덮어쓰지 않고 사본으로 넣는다
+          var i=2; while(cur[name+' ('+i+')']) i++;
+          name=name+' ('+i+')'; renamed++;
+        }
+        cur[name]=v; added++;
+      }
+      localStorage.setItem('soetae_zones',JSON.stringify(cur));
+      _refreshZoneList();
+      alert('가져오기 완료 — '+added+'건 추가'
+        +(renamed?(' (이름 중복 '+renamed+'건은 사본으로 저장)'):'')
+        +(skipped?(' · 좌표 없어 건너뜀 '+skipped+'건'):''));
+    }catch(e){ alert('가져오기 실패: '+e.message); }
+    inp.value='';
+  };
+  r.readAsText(f);
+}
 function loadZone(name){ if(!name||!_map)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var zz=z[name]; if(!zz)return; _polyPts=zz.pts.slice(); if(zz.addr)document.getElementById('addr').value=zz.addr; _drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); if(_vtxLayer){_map.removeLayer(_vtxLayer);_vtxLayer=null;} _drawPolygon(); }
 
 async function runAt(lat, lon){
