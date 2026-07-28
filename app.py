@@ -384,8 +384,15 @@ def api_trend():
     code = request.args.get("code", "").strip()
     if not code:
         return jsonify({"error": "시군구 코드가 없습니다."})
+    # 연도 범위를 열어둔다. 화면은 기본 10개년이면 충분하지만, 법정 쇠퇴 판정은
+    # "최근 30년 최대 대비 20% 감소"를 요구하므로 그때는 훨씬 긴 구간이 필요하다.
     try:
-        return jsonify(kosis.trends(code))
+        sy = int(request.args.get("sy", 2014))
+        ey = int(request.args.get("ey", 2023))
+    except ValueError:
+        return jsonify({"error": "연도 형식이 잘못되었습니다."})
+    try:
+        return jsonify(kosis.trends(code, sy, ey))
     except Exception as e:
         return jsonify({"error": f"추이 조회 오류: {e}"})
 
