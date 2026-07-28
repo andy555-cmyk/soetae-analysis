@@ -272,23 +272,27 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
     grades = []; idx_vals = []; year_used = year; year_note = None
     if signgu:
         grades, idx_vals = _fetch_year(signgu, year)
-        # 시군구별로 최신 연도 커버리지가 다르다. 산청(48860) 2023은 노후건축물비율 실측이
-        # 없어 등급 폴백으로 떨어지는데, 노후건축물은 이 앱에서 유일하게 법정 직접판정이
-        # 가능한 지표다. 그게 빠지면 "법정 충족" 판정 자체를 못 하고 종합등급도 과대해진다
-        # (산청 2023=E / 2022=D). 실측이 없으면 직전 연도로 후퇴하되, 반드시 화면에 밝힌다.
-        for back in (1, 2):
-            if decline_idx.find_value(idx_vals, "노후건축물비율", "노후주택비율")[0] is not None:
-                break
-            try:
-                alt = str(int(year) - back)
-            except ValueError:
-                break
-            g2, i2 = _fetch_year(signgu, alt)
-            if decline_idx.find_value(i2, "노후건축물비율", "노후주택비율")[0] is not None:
-                grades, idx_vals, year_used = g2, i2, alt
-                year_note = (f"{year}년은 이 시군구의 노후건축물비율 실측이 제공되지 않아 "
-                             f"{alt}년 기준으로 진단했습니다. (법정 직접판정이 가능한 유일한 지표입니다)")
-                break
+        # 노후건축물비율은 이 앱에서 유일하게 법정 직접판정이 가능한 지표다. 빠지면 "법정 충족"
+        # 판정 자체를 못 하고 등급 폴백으로 종합등급이 과대해진다.
+        # 빠지는 원인은 대부분 '연도에 데이터가 없어서'가 아니라 data.go.kr 스로틀링에 걸린
+        # 일시적 호출 실패다(구버전이 81회를 한꺼번에 쏘던 시절 산청이 실제로 이렇게 틀어졌다).
+        # 그래서 ①같은 연도 재조회를 먼저 시도하고 ②그래도 없을 때만 직전 연도로 후퇴한다.
+        if decline_idx.find_value(idx_vals, "노후건축물비율", "노후주택비율")[0] is None:
+            _IDX_CACHE.pop(f"idx_{signgu}_{year}", None)   # 불완전 응답을 캐시에 남기지 않는다
+            grades, idx_vals = _fetch_year(signgu, year)
+            for back in (1, 2):
+                if decline_idx.find_value(idx_vals, "노후건축물비율", "노후주택비율")[0] is not None:
+                    break
+                try:
+                    alt = str(int(year) - back)
+                except ValueError:
+                    break
+                g2, i2 = _fetch_year(signgu, alt)
+                if decline_idx.find_value(i2, "노후건축물비율", "노후주택비율")[0] is not None:
+                    grades, idx_vals, year_used = g2, i2, alt
+                    year_note = (f"{year}년 노후건축물비율 실측을 두 번 조회했으나 받지 못해 "
+                                 f"{alt}년 기준으로 진단했습니다. (법정 직접판정이 가능한 유일한 지표입니다)")
+                    break
     gonga = next((int(g["value"]) for g in grades if "공가율" in (g["mean"] or "")), None)
     vac["gonga"] = gonga
     verdict = compute_verdict(grades, idx_vals) if (grades or idx_vals) else None
