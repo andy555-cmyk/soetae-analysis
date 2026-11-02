@@ -803,6 +803,7 @@ input#addr::placeholder{color:var(--n400)}
 <script>
 const out=document.getElementById('out');
 let RADIUS=500, _map=null;
+let _extR=0;   // 바깥 앱이 넘긴 반경 — 지도가 생긴 뒤 다시 셀 때도 이보다 작게 줄이지 않는다
 let _drawMode=false, _polyPts=[], _polyLayer=null, _polyLine=null, _vtxLayer=null, _zoneCentroid=null, _zoneRadius=null;
 // 진단 요청 일련번호. 조회가 수십 초 걸리는 API라, 먼저 보낸 요청의 응답이 늦게 도착해
 // 나중에 조회한 지역의 화면을 덮어쓰는 사고가 실제로 난다(다른 지역 수치를 보게 됨).
@@ -1330,8 +1331,8 @@ function _redrawVerts(){ if(_vtxLayer){_map.removeLayer(_vtxLayer);_vtxLayer=nul
 function undoVertex(){ if(!_polyPts.length)return; _polyPts.pop(); _redrawVerts(); _renderZoneInfo(false); _updateDrawBtns(); }
 function _drawPolygon(){ if(_polyLine){_map.removeLayer(_polyLine);_polyLine=null;} if(_polyLayer){_map.removeLayer(_polyLayer);_polyLayer=null;} _polyLayer=L.polygon(_polyPts,{color:'#dc2626',weight:2,fillColor:'#dc2626',fillOpacity:.12}).addTo(_map); try{_map.fitBounds(_polyLayer.getBounds(),{padding:[20,20]});}catch(e){} _renderZoneInfo(true); _updateDrawBtns(); }
 function finishDraw(){ var st2=document.getElementById('drawstat'); if(_polyPts.length<3){ if(st2)st2.textContent='⚠️ 꼭짓점을 3개 이상 찍어야 구역계가 완성됩니다. (현재 '+_polyPts.length+'개)'; return; } _drawMode=false; try{_map.doubleClickZoom.enable();}catch(e){} var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); if(st2)st2.textContent='✅ 구역계 완성 — [이 구역계로 분석]을 누르면 이 구역 중심으로 진단합니다. [저장]으로 재사용할 수 있습니다.'; _drawPolygon(); }
-function clearDraw(silent){ _polyPts=[]; if(_map){ if(_polyLine)_map.removeLayer(_polyLine); if(_polyLayer)_map.removeLayer(_polyLayer); if(_vtxLayer)_map.removeLayer(_vtxLayer); try{_map.doubleClickZoom.enable();}catch(e){}} _polyLine=null;_polyLayer=null;_vtxLayer=null;_zoneCentroid=null;_zoneRadius=null; if(!silent){_drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); var st=document.getElementById('drawstat'); if(st)st.textContent='';} _renderZoneInfo(false); _updateDrawBtns(); }
-function _renderZoneInfo(closed){ var el=document.getElementById('drawinfo'); if(!el)return; if(!_polyPts.length){el.innerHTML='';var s0=document.getElementById('drawstat');if(s0&&!_drawMode)s0.textContent='';return;} var c=_centroid(_polyPts); _zoneCentroid=c; var mx=0; _polyPts.forEach(function(p){mx=Math.max(mx,_distM(c,p));}); _zoneRadius=Math.min(3000,Math.max(300,Math.round(mx))); var area=closed?_polyArea(_polyPts):0; el.innerHTML='<b>꼭짓점</b> '+_polyPts.length+'개'+(closed?(' · <b>면적</b> '+_fmtArea(area)+' · <b>중심</b> '+c[0].toFixed(5)+', '+c[1].toFixed(5)+' · <b>분석반경</b> '+_zoneRadius+'m'):' (그리는 중…)'); }
+function clearDraw(silent){ _polyPts=[]; if(_map){ if(_polyLine)_map.removeLayer(_polyLine); if(_polyLayer)_map.removeLayer(_polyLayer); if(_vtxLayer)_map.removeLayer(_vtxLayer); try{_map.doubleClickZoom.enable();}catch(e){}} _polyLine=null;_polyLayer=null;_vtxLayer=null;_zoneCentroid=null;_zoneRadius=null;_extR=0; if(!silent){_drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); var st=document.getElementById('drawstat'); if(st)st.textContent='';} _renderZoneInfo(false); _updateDrawBtns(); }
+function _renderZoneInfo(closed){ var el=document.getElementById('drawinfo'); if(!el)return; if(!_polyPts.length){el.innerHTML='';var s0=document.getElementById('drawstat');if(s0&&!_drawMode)s0.textContent='';return;} var c=_centroid(_polyPts); _zoneCentroid=c; var mx=0; _polyPts.forEach(function(p){mx=Math.max(mx,_distM(c,p));}); _zoneRadius=Math.min(3000,Math.max(300,Math.round(mx),_extR||0)); var area=closed?_polyArea(_polyPts):0; el.innerHTML='<b>꼭짓점</b> '+_polyPts.length+'개'+(closed?(' · <b>면적</b> '+_fmtArea(area)+' · <b>중심</b> '+c[0].toFixed(5)+', '+c[1].toFixed(5)+' · <b>분석반경</b> '+_zoneRadius+'m'):' (그리는 중…)'); }
 function _updateDrawBtns(){ var closed=!!_polyLayer; var d0=document.getElementById('btnDraw'),u=document.getElementById('btnUndo'),f=document.getElementById('btnFinish'),a=document.getElementById('btnAnalyze'),s=document.getElementById('btnSave'); if(d0)d0.style.display=_drawMode?'none':''; if(u)u.style.display=(_drawMode&&_polyPts.length>=1)?'':'none'; if(f)f.style.display=(_drawMode&&_polyPts.length>=3)?'':'none'; if(a)a.style.display=closed?'':'none'; if(s)s.style.display=closed?'':'none'; }
 async function analyzeZone(){
   if(!_zoneCentroid||_polyPts.length<3){alert('먼저 구역계를 완성하세요.');return;}
@@ -1388,13 +1389,42 @@ function importZones(inp){
   };
   r.readAsText(f);
 }
-function loadZone(name){ if(!name||!_map)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var zz=z[name]; if(!zz)return; _polyPts=zz.pts.slice(); if(zz.addr)document.getElementById('addr').value=zz.addr; _drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); if(_vtxLayer){_map.removeLayer(_vtxLayer);_vtxLayer=null;} _drawPolygon(); }
+function loadZone(name){ if(!name||!_map)return; var z=JSON.parse(localStorage.getItem('soetae_zones')||'{}'); var zz=z[name]; if(!zz)return; _extR=0; _polyPts=zz.pts.slice(); if(zz.addr)document.getElementById('addr').value=zz.addr; _drawMode=false; var mc=document.querySelector('.mapcard'); if(mc)mc.classList.remove('drawing'); if(_vtxLayer){_map.removeLayer(_vtxLayer);_vtxLayer=null;} _drawPolygon(); }
 
 async function runAt(lat, lon){
   RADIUS = RADIUS || 500;
   const d=await _diagnose('/api/diagnose?lat='+lat+'&lon='+lon+'&radius='+RADIUS,'선택 지점을 진단하는 중…');
   if(d&&d.address) document.getElementById('addr').value=d.address;
 }
+
+// 바깥 앱(DAYZ 등)이 대상지 구역계를 주소창 값으로 넘기면 바로 그 구역을 진단한다.
+// ?poly=lat,lng;lat,lng;... (또는 ?ring=) · ?radius= (또는 ?r=). 값이 없거나 틀리면 평소대로 기본 화면.
+// 받는 것은 좌표뿐이다 — 키·계정 값은 받지도 쓰지도 않는다.
+function _zoneFromUrl(){
+  try{
+    const q=new URLSearchParams(location.search);
+    const raw=q.get('poly')||q.get('ring'); if(!raw)return null;
+    const pts=raw.split(';').map(function(t){return t.split(',').map(function(v){return v.trim()===''?NaN:Number(v);});});
+    if(pts.length<3||pts.length>2000)return null;
+    // 한 점이라도 틀리면 통째로 받지 않는다(기본 화면 그대로)
+    if(pts.some(function(a){return a.length!==2||!(a[0]>32&&a[0]<39.5&&a[1]>123&&a[1]<132.5);}))return null;
+    const f=pts[0], l=pts[pts.length-1]; if(f[0]===l[0]&&f[1]===l[1])pts.pop();
+    const uniq={}; pts.forEach(function(a){uniq[a[0]+','+a[1]]=1;}); if(Object.keys(uniq).length<3)return null;
+    if(_polyArea(pts)<1)return null;   // 일직선·한 점처럼 면적이 없는 구역
+    const rr=q.get('radius')||q.get('r'); let r=null;
+    if(rr!=null&&rr!==''){ r=Number(rr); if(!(isFinite(r)&&r>0))return null; r=Math.min(3000,Math.max(100,Math.round(r))); }
+    return {pts:pts, r:r, name:(q.get('site_name')||'').slice(0,80)};
+  }catch(e){return null;}
+}
+(function(){
+  const z=_zoneFromUrl(); if(!z)return;
+  _polyPts=z.pts.slice(); _extR=z.r||0;
+  // 지도·안내칸은 첫 진단 뒤에 생기므로 중심·반경을 여기서 직접 잡는다(_renderZoneInfo 와 같은 셈)
+  const c=_centroid(_polyPts); let mx=0; _polyPts.forEach(function(p){mx=Math.max(mx,_distM(c,p));});
+  _zoneCentroid=c; _zoneRadius=Math.min(3000,Math.max(300,Math.round(mx),_extR));
+  if(z.name){ const st=document.getElementById('drawstat'); if(st)st.textContent='받은 대상지: '+z.name; }
+  analyzeZone();
+})();
 </script></div></body></html>"""
 
 if __name__ == "__main__":
