@@ -83,7 +83,7 @@ def grade_note(raw: str, chosen: str, sigungu_name: str = "", year: str = "") ->
     if not raw or not chosen or raw == chosen:
         return None
     parts = []
-    if is_city_level(raw, chosen):
+    if is_city_level(raw, chosen) and city_name(sigungu_name) != str(sigungu_name or ""):   # 이름이 「○○시 ○○구」일 때만(광주 자치구 새 12 코드가 우연히 맞는 경우 막기)
         parts.append(f"정부 등급표가 일반구가 아니라 시 단위라 {city_name(sigungu_name)} 값")
     if raw[:2] != chosen[:2]:
         parts.append(f"{str(year) + '년 ' if year else ''}등급표가 옛 시군구 코드라 {chosen}로 받음")
