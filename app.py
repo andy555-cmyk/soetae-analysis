@@ -457,6 +457,8 @@ def api_trend():
     code = request.args.get("code", "").strip()
     if not code:
         return jsonify({"error": "시군구 코드가 없습니다."})
+    # 12/20: 전남광주통합 새 번호(12xxx)는 통계청 시계열이 옛 번호(46·29)에만 있다 — 이름(name)이 오면 옛 번호로(데이즈 등 바깥 호출용)
+    code = areacode.legacy_code(code, request.args.get("name", ""))
     # 연도 범위를 열어둔다. 화면은 기본 10개년이면 충분하지만, 법정 쇠퇴 판정은
     # "최근 30년 최대 대비 20% 감소"를 요구하므로 그때는 훨씬 긴 구간이 필요하다.
     try:

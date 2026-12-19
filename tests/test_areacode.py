@@ -1,5 +1,6 @@
 """등급표 코드 고르기(12/20): 일반구 → 시 · 전북 52 → 45 · 전남광주통합 12 → 옛 46/29. 정부 API 는 가짜로 바꿔 끼운다."""
 import os, sys, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import areacode
 import app
@@ -69,3 +70,16 @@ class T(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrendNameTest(unittest.TestCase):
+    """/api/trend?code=12110&name=목포시 → 통계청은 옛 번호 46110 으로 부른다(이름 없으면 예전 그대로)"""
+    def test_trend_legacy(self):
+        import app as A
+        seen = []
+        with mock.patch.object(A.kosis, "trends", side_effect=lambda c, sy, ey: seen.append(c) or {"population": []}):
+            cl = A.app.test_client()
+            cl.get("/api/trend?code=12110&name=%EB%AA%A9%ED%8F%AC%EC%8B%9C")
+            cl.get("/api/trend?code=12110")
+            cl.get("/api/trend?code=41131&name=%EC%84%B1%EB%82%A8%EC%8B%9C%20%EC%88%98%EC%A0%95%EA%B5%AC")
+        self.assertEqual(seen, ["46110", "12110", "41131"])
