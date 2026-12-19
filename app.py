@@ -9,7 +9,7 @@ Noto Sans KR + 뉴트럴/슬레이트 팔레트 + 종합판정 카드(빨강/초
 등급 방향은 전국 상대등급 해석(증감률↑=양호, 노후율↑=쇠퇴)을 적용하고 화면에 명시(잠정)."""
 import os
 from flask import Flask, request, jsonify
-import geocode, commercial, decline_grade, decline_idx, vacancy, building, config, kosis
+import geocode, commercial, decline_grade, decline_idx, vacancy, building, config, kosis, areacode
 
 app = Flask(__name__)
 _GRADE_CACHE = {}       # 시군구+연도 쇠퇴등급 캐시 — 첫 화면용 축소분
@@ -237,12 +237,13 @@ def _fetch_year(signgu, year):
         with _TPE(max_workers=2) as _ex:
             _fg = _ex.submit(decline_grade.sigungu_indicators, signgu, year, 40, GRADE_WANTED, GRADE_REQUIRED) if need_g else None
             _fi = _ex.submit(decline_idx.sigungu_values, signgu, year, 40, IDX_WANTED) if need_i else None
+            # 조회 중 예외(스로틀링 등)는 저장하지 않는다 — 빈 결과가 재시작 전까지 남아 「등급 자료 없음」이 굳던 것(12/20)
             if _fg is not None:
                 try: _GRADE_CACHE[ck] = _fg.result()
-                except Exception: _GRADE_CACHE[ck] = []
+                except Exception: pass
             if _fi is not None:
                 try: _IDX_CACHE[ick] = _fi.result()
-                except Exception: _IDX_CACHE[ick] = []
+                except Exception: pass
     return _GRADE_CACHE.get(ck, []), _IDX_CACHE.get(ick, [])
 
 def _parse_poly(s):
@@ -310,9 +311,20 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
         vacancy.save(cur, snap_path)
         vac = {"has_prev":False, "base_date":cur["date"], "base_count":cur["count"]}
     signgu = _signgu_from_geo(geo)
-    grades = []; idx_vals = []; year_used = year; year_note = None
+    raw_code, area_name = signgu, (geo.get("sigungu") or "")
+    grades = []; idx_vals = []; year_used = year; year_note = None; grade_note = None
     if signgu:
-        grades, idx_vals = _fetch_year(signgu, year)
+        # 등급표 코드는 지오코더 코드와 다를 때가 있다(일반구 → 시 · 전북 52 → 45 · 전남광주통합 12 → 옛 46/29). areacode.py 참고
+        cands = areacode.grade_candidates(signgu, area_name)
+        for cand in cands:
+            grades, idx_vals = _fetch_year(cand, year)
+            if grades:
+                signgu = cand
+                break
+        else:
+            if cands:
+                signgu = cands[0]   # 어느 후보도 등급이 없으면(그해 미공표·일시 실패) 아래 연도 되짚기는 가장 맞을 코드로 — 0개가 확인된 원래 코드로 헛호출하지 않게
+                grades, idx_vals = _fetch_year(signgu, year)
         # 노후건축물비율은 이 앱에서 유일하게 법정 직접판정이 가능한 지표다. 빠지면 "법정 충족"
         # 판정 자체를 못 하고 등급 폴백으로 종합등급이 과대해진다.
         # 빠지는 원인은 대부분 '연도에 데이터가 없어서'가 아니라 data.go.kr 스로틀링에 걸린
@@ -352,7 +364,7 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
     pop_legal = None
     if signgu:
         try:
-            pop_legal = kosis.population_legal(signgu, year_used)
+            pop_legal = kosis.population_legal(areacode.legacy_code(raw_code, area_name), year_used)
         except Exception:
             pop_legal = None
     verdict = compute_verdict(grades, idx_vals, pop_legal) if (grades or idx_vals) else None
@@ -366,12 +378,13 @@ def diagnose(address=None, radius=500, year="2023", latlon=None, poly=None):
             "sigungu":geo.get("sigungu"), "emd":geo.get("emd"), "radius":radius,
             "commercial":comm, "vacancy":vac, "zone":zone,
             "diagnosis":verdict, "tags":tags, "no_grade":no_grade, "building":bld,
-            "grade_area":geo.get("sigungu"),
+            "grade_area":(areacode.city_name(area_name) if areacode.is_city_level(raw_code, signgu) else geo.get("sigungu")),
+            "grade_note": (areacode.grade_note(raw_code, signgu, area_name, year_used) if raw_code and grades else None), "grade_code": signgu, "trend_code": (areacode.legacy_code(raw_code, area_name) if raw_code else None),
             "grade_year":year_used, "year_requested":year, "year_note":year_note,
             # 어느 지오코더가 응답했는지(vworld / kakao / vworld_rev). VWorld 간헐 실패 시
             # 카카오 폴백이 실제로 물렸는지 확인할 방법이 이것뿐이다(미결 9).
             "geocoder": geo.get("source"), "pop_legal": pop_legal,
-            "sigungu_code": signgu}
+            "sigungu_code": raw_code}   # 예전 그대로(지오코더 코드) — 등급표 코드는 grade_code, 인구 추이는 trend_code
             # grades_by_sector(상세 40개)는 응답에 싣지 않는다 → 화면을 먼저 그리고 /api/grades가 채운다
 
 @app.route("/health")
@@ -1029,7 +1042,7 @@ async function loadGrades(d){
   if(!d||!d.sigungu_code) return;
   const my=_reqSeq;
   try{
-    const r=await fetch('/api/grades?code='+encodeURIComponent(d.sigungu_code)+'&year='+encodeURIComponent(d.grade_year||''));
+    const r=await fetch('/api/grades?code='+encodeURIComponent(d.grade_code||d.sigungu_code)+'&year='+encodeURIComponent(d.grade_year||''));
     const t=await r.json();
     if(my!==_reqSeq) return;                    // 그 사이 다른 지역을 조회했으면 버린다
     const b=document.getElementById('gradedetail'); if(!b) return;
@@ -1046,7 +1059,7 @@ async function loadGrades(d){
 async function loadTrends(d){
   if(!d || !d.sigungu_code) return;
   try{
-    var r=await fetch('/api/trend?code='+encodeURIComponent(d.sigungu_code));
+    var r=await fetch('/api/trend?code='+encodeURIComponent(d.trend_code||d.sigungu_code));
     var t=await r.json(); if(!t || t.error) return;
     var map={POP:{s:t.population,color:'#0f172a',unit:'명',title:'인구 추이'},
              BIZ:{s:t.business,color:'#334155',unit:'개',title:'사업체 추이'},
@@ -1102,6 +1115,12 @@ function render(d){
   h+='<div class="toolbar no-print"><div class=backrow onclick="reset()">'+IC.back+'다른 지역 진단</div>'
     +'<button class="pdfbtn solid" onclick="printAll()">'+IC.dl+' PDF 보고서 저장</button></div>';
 
+  // 등급표를 다른 코드(시 단위·옛 시군구 코드)로 받았으면 밝힌다 — 구 화면에 시 값이 섞인 것을 숨기지 않게(12/20)
+  if(d.grade_note){
+    h+='<div class="card" style="border-color:var(--gC);background:#fffbeb"><div style="display:flex;gap:10px;align-items:flex-start">'
+      +'<span style="color:var(--gD)">'+IC.alert+'</span><div><div style="font-weight:700;font-size:15px">등급 기준 지역 안내</div>'
+      +'<div class=cnote style="margin-top:4px">'+esc(d.grade_note)+'</div></div></div></div>';
+  }
   // 기준연도 자동 후퇴 안내 — 조용히 연도를 바꾸면 안 되므로 반드시 화면에 밝힌다
   if(d.year_note){
     h+='<div class="card" style="border-color:var(--gC);background:#fffbeb"><div style="display:flex;gap:10px;align-items:flex-start">'
